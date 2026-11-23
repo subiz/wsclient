@@ -1,4 +1,5 @@
 var {xhrsend, randomString, reportCallbackError} = require('./common.js')
+const startReceiverQuality = require('./receiver-quality.js')
 const servers = {
 	iceServers: [{urls: ['stun:stun.l.google.com:19302']}],
 }
@@ -504,6 +505,14 @@ function WebRTCConn(options) {
 		}
 		op.check()
 		session.status = 'connected'
+		if (session.peer.getStats) {
+			const path = 'quality?x-access-token=' + encodeURIComponent(access_token) +
+				'&connection_id=' + encodeURIComponent(session.connId) + '&call_id=' + encodeURIComponent(op.callid) +
+				'&account_id=' + encodeURIComponent(accid)
+			session.stopQuality = startReceiverQuality(env, session.peer, (body, cb) =>
+				callAPI('post', apiBaseFor(session.callid) + path, jsonify(body), cb),
+			)
+		}
 		return session
 	}
 
@@ -540,6 +549,7 @@ function WebRTCConn(options) {
 		let peer = session && session.peer
 		if (session) {
 			session.transportEnded = true
+			if (session.stopQuality) session.stopQuality()
 			clearDisconnectTimer(session)
 		}
 		if (peer) {

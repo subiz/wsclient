@@ -763,3 +763,57 @@ test('new setup attempts after shutdown return shutdown and release supplied med
 	assert.equal(h.requests.length, 0)
 	assert.equal(h.timerCount(), 0)
 })
+
+for (const direction of ['inbound', 'outbound']) {
+	test('uploads receiver quality on the owning connection and stops at hangup: ' + direction, async () => {
+		const h = environment({connected: true})
+		const result = direction === 'inbound'
+			? h.rtc.answerCall('quality-call', h.stream())
+			: h.rtc.makeCall('to', 'from', Promise.resolve(h.stream()), 'quality-call')
+		await h.flush()
+		h.peers[0].getStats = async () => {
+			const sequence = Math.floor(h.env.Date.now() / 1000)
+			return new Map([
+				['in', {id: 'in', type: 'inbound-rtp', kind: 'audio', ssrc: 5, transportId: 'transport',
+					timestamp: h.env.Date.now(), packetsLost: sequence, packetsReceived: 49 * sequence,
+					packetsDiscarded: 2 * sequence, jitter: 0.012, jitterBufferDelay: 0.5 * sequence,
+					jitterBufferEmittedCount: 50 * sequence, concealedSamples: 4 * sequence, totalSamplesReceived: 400 * sequence}],
+				['transport', {selectedCandidatePairId: 'pair'}],
+				['pair', {currentRoundTripTime: 0.04}],
+			])
+		}
+		const listen = h.take('listen')
+		listen.cb(JSON.stringify({api_url: 'https://home.subiz.com.vn/wc/'}), 200)
+		await h.flush()
+		h.take(direction === 'inbound' ? 'answer' : 'call').cb('{}', 200)
+		await h.tick(1000)
+		const first = h.take('quality')
+		assert.equal(JSON.parse(first.body).kind, 'clock')
+		first.cb('{}', 409)
+		await h.tick(2000)
+		const clock = h.take('quality')
+		const local = h.env.Date.now()
+		clock.cb(JSON.stringify({server_ms: local + 5000, connected_ms: local}), 200)
+		await h.tick(2000)
+		const req = h.take('quality')
+		const url = new URL(req.url)
+		assert.equal(url.origin + url.pathname, 'https://home.subiz.com.vn/wc/quality')
+		assert.equal(url.searchParams.get('connection_id'), new URL(listen.url).searchParams.get('connection_id'))
+		assert.equal(url.searchParams.get('call_id'), 'quality-call')
+		assert.deepEqual(JSON.parse(req.body), {
+			kind: 'sample', at_ms: local + 6500, interval_ms: 1000, clock_error_ms: 0,
+			lost_packets: 1, received_packets: 49, loss_pct: 2, discarded: 2,
+			concealed_samples: 4, total_samples: 400, concealed_pct: 1,
+			jitter_ms: 12, buffer_ms: 10, media_rtt_ms: 40,
+		})
+		ended(h, listen)
+		await result
+		assert.equal(req.aborted, true)
+		const count = h.requests.length
+		req.cb('{}', 200)
+		await h.tick(8000)
+		assert.equal(h.requests.length, count)
+		h.rtc.shutdown()
+		assert.equal(h.timerCount(), 0)
+	})
+}

@@ -1,11 +1,12 @@
 {
 	"name": "@subiz/wsclient",
-	"version": "4.0.38",
+	"version": "4.0.39",
 	"main": "realtime.js",
 	"files": [
 		"realtime.js",
 		"webphone.js",
 		"webrtc.js",
+		"receiver-quality.js",
 		"common.js",
 		"README.md"
 	],
@@ -21,6 +22,6 @@
 	"homepage": "https://github.com/subiz/wsclient#readme",
 	"description": "Subiz realtime subscriptions over HTTP long polling and browser WebRTC calling.",
 	"devDependencies": {
-		"tape": "^5.10.3"
+		"tape": "^5.11.0"
 	}
 }
