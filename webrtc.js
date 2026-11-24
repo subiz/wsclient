@@ -49,6 +49,7 @@ function WebRTCConn(options) {
 	const disconnectGraceMs = 30000
 	const rtpStaleMs = 90000
 	const inviteStaleMs = 120000
+	const keepaliveIntervalMs = 10000
 	const setupTimeoutMs = options.setupTimeoutMs > 0 ? options.setupTimeoutMs : 60000
 	let operations = new Set()
 
@@ -466,6 +467,52 @@ function WebRTCConn(options) {
 		return out
 	}
 
+	let startKeepalive = (session) => {
+		const {callid, connId} = session
+		const path = 'keepalive?x-access-token=' + encodeURIComponent(access_token) +
+			'&connection_id=' + encodeURIComponent(connId) + '&call_id=' + encodeURIComponent(callid) +
+			'&account_id=' + encodeURIComponent(accid)
+		let stopped = false
+		let pending
+		const cancelPending = () => {
+			const request = pending
+			pending = undefined
+			if (request && request.abort) request.abort()
+		}
+		const stop = () => {
+			stopped = true
+			env.clearInterval(timer)
+			cancelPending()
+		}
+		const send = () => {
+			if (stopped || dead || session.transportEnded || getSessionByConn(connId) !== session || isCallEndedLocally(callid)) return stop()
+			// Give a stalled request one interval. Custom transports without abort must finish first.
+			if (pending && !pending.abort) return
+			cancelPending()
+			if (stopped) return
+			const request = {}
+			pending = request
+			try {
+				const handle = callAPI('post', apiBaseFor(callid) + path, undefined, (body, code) => {
+					if (pending !== request) return
+					pending = undefined
+					if (code !== 400 && code !== 409) return
+					const data = typeof body === 'string' ? parseJSON(body) : body
+					if (data && ((code === 400 && data.error === 'unknown_connection') || (code === 409 && data.error === 'call_ended'))) stop()
+				})
+				if (typeof handle === 'function') request.abort = protect(handle)
+				else if (handle && handle.abort) request.abort = protect(() => handle.abort())
+				if (stopped && request.abort) request.abort()
+			} catch (err) {
+				if (pending === request) pending = undefined
+				reportCallbackError(err)
+			}
+		}
+		const timer = env.setInterval(send, keepaliveIntervalMs)
+		session.stopKeepalive = stop
+		send()
+	}
+
 	let connectOperation = async (op, stream, talk) => {
 		op.check()
 		op.stream = stream
@@ -486,6 +533,7 @@ function WebRTCConn(options) {
 		collect(talk ? 'join_call' : 'listen_call', op.callid, env.Date.now() - started)
 		if (out.code !== 200) throw operationError(out.body || 'listen_failed')
 		pinSessionApiBase(session.connId, out.body)
+		startKeepalive(session)
 		while (true) {
 			op.check()
 			let peer = session.peer
@@ -549,6 +597,7 @@ function WebRTCConn(options) {
 		let peer = session && session.peer
 		if (session) {
 			session.transportEnded = true
+			if (session.stopKeepalive) session.stopKeepalive()
 			if (session.stopQuality) session.stopQuality()
 			clearDisconnectTimer(session)
 		}

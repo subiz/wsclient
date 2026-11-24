@@ -232,6 +232,83 @@ function ended(h, request, code = 'normal') {
 	})
 }
 
+function keepalives(h) {
+	return h.requests.filter((request) => new URL(request.url).pathname === '/wc/keepalive')
+}
+
+for (const side of ['client', 'server']) {
+	test('outbound keepalive stops on ' + side + ' hangup', async () => {
+		const h = environment()
+		const result = h.rtc.makeCall('to', 'from', Promise.resolve(h.stream()), 'outbound')
+		await h.flush()
+		const listen = h.take('listen')
+		await h.tick(10000)
+		assert.equal(keepalives(h).length, 0)
+		listen.cb('{"api_url":"https://node.subiz.com.vn/wc/"}', 200)
+		await h.flush()
+		const first = h.take('keepalive')
+		const url = new URL(first.url)
+		assert.equal(first.method, 'post')
+		assert.equal(url.origin, 'https://node.subiz.com.vn')
+		for (const key of ['account_id', 'call_id', 'connection_id', 'x-access-token']) {
+			assert.equal(url.searchParams.get(key), new URL(listen.url).searchParams.get(key))
+		}
+		first.cb('', -1)
+		h.peers[0].iceConnectionState = 'connected'
+		h.rtc.setCallMuted('outbound', true)
+		await h.tick(9999)
+		h.take('call').cb('{}', 200)
+		assert.equal(keepalives(h).length, 1)
+		await h.tick(1)
+		const pending = h.take('keepalive')
+		assert.equal(pending.url, first.url)
+		if (side === 'client') h.rtc.hangupCall('outbound')
+		else ended(h, listen)
+		assert.equal(pending.aborted, true)
+		pending.cb('{}', 200)
+		await h.tick(60000)
+		assert.equal((await result).status, 'ended')
+		assert.equal(keepalives(h).length, 2)
+		h.rtc.shutdown()
+	})
+}
+
+test('late listen response after a local hangup cannot start keepalive', async () => {
+	const h = environment()
+	h.rtc.joinCall('early', h.stream(), () => {})
+	await h.flush()
+	const listen = h.take('listen')
+	h.rtc.hangupCall('early')
+	listen.cb('{}', 200)
+	await h.tick(30000)
+	assert.equal(keepalives(h).length, 0)
+	h.rtc.shutdown()
+})
+
+for (const [code, error] of [[400, 'unknown_connection'], [409, 'call_ended']]) {
+	test('keepalive stops only for the connection reported as ' + error, async () => {
+		const h = environment({connected: true})
+		for (const id of ['first', 'second']) {
+			h.rtc.joinCall(id, h.stream(), () => {})
+			await h.flush()
+			h.take('listen').cb('{}', 200)
+			await h.flush()
+		}
+		h.take('keepalive').cb(JSON.stringify({error}), code)
+		const stalled = h.take('keepalive')
+		await h.tick(10000)
+		assert.equal(stalled.aborted, true)
+		stalled.cb(JSON.stringify({error}), code)
+		const next = h.take('keepalive')
+		assert.equal(next.url, stalled.url)
+		next.cb('{}', 200)
+		await h.tick(10000)
+		assert.deepEqual(keepalives(h).map((r) => new URL(r.url).searchParams.get('call_id')),
+			['first', 'second', 'second', 'second'])
+		h.rtc.shutdown()
+	})
+}
+
 test('late response from replaced join cannot close the new connection', async () => {
 	const h = environment({connected: true}),
 		results = []
