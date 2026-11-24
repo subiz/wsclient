@@ -49,10 +49,9 @@ module.exports = function startReceiverQuality(env, peer, post) {
 	function cancelRequest() {
 		const request = pending
 		pending = undefined
-		if (!request || !request.handle) return
+		if (!request || !request.abort) return
 		try {
-			if (typeof request.handle === 'function') request.handle()
-			else if (request.handle.abort) request.handle.abort()
+			request.abort()
 		} catch (err) {
 			reportCallbackError(err)
 		}
@@ -62,7 +61,7 @@ module.exports = function startReceiverQuality(env, peer, post) {
 		const request = {sent: now()}
 		pending = request
 		try {
-			request.handle = post(body, (reply, code) => {
+			const handle = post(body, (reply, code) => {
 				if (pending !== request || stopped) return
 				pending = undefined
 				const arrived = now()
@@ -83,6 +82,8 @@ module.exports = function startReceiverQuality(env, peer, post) {
 					}
 				}
 			})
+			if (typeof handle === 'function') request.abort = handle
+			else if (typeof handle?.abort === 'function') request.abort = () => handle.abort()
 		} catch (_) {
 			pending = undefined
 			retryAt = now() + 2000
@@ -91,7 +92,7 @@ module.exports = function startReceiverQuality(env, peer, post) {
 
 	async function tick() {
 		if (stopped || reading || now() < retryAt) return
-		if (pending && now() - pending.sent >= 4000) cancelRequest()
+		if (pending?.abort && now() - pending.sent >= 4000) cancelRequest()
 		if (pending) return
 		if (!clock) return send({kind: 'clock'})
 		reading = true

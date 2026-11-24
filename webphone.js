@@ -145,7 +145,7 @@ function WebPhone(access_token, realtime) {
 
 	this.answerWebCall = function (callid) {
 		current_call_id = callid
-		return webrtcconn.answerCall(callid, getMicroPermissions()).then(function (out) {
+		return webrtcconn.answerCall(callid, getMicroPermissions).then(function (out) {
 			return out.error ? {error: out.error} : out.body
 		})
 	}

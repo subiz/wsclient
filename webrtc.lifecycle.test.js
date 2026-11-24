@@ -894,3 +894,345 @@ for (const direction of ['inbound', 'outbound']) {
 		assert.equal(h.timerCount(), 0)
 	})
 }
+
+test('a new blind transfer can ring a previously declined call exactly once', async () => {
+	const h = environment()
+	const call = {call_id: 'customer', status: 'dialing', direction: 'inbound', from_number: '123'}
+	h.emit({type: 'call_invited', created: 1, data: {call_info: {...call}}})
+	h.rtc.hangupCall(call.call_id)
+	assert.equal(h.rtc.matchCall(call.call_id).status, 'ended')
+	const transfer = {type: 'call_invited', created: 3, data: {call_info: {...call, transfer_to: '2222'}}}
+	h.emit(transfer)
+	h.emit({type: 'call_ended', created: 2, data: {call_info: {...call, status: 'ended'}}})
+	assert.equal(h.rtc.matchCall(call.call_id).status, 'dialing')
+	h.rtc.hangupCall(call.call_id)
+	h.emit(transfer)
+	assert.equal(h.rtc.matchCall(call.call_id).status, 'ended')
+})
+
+function transferInvite(h, created) {
+	h.emit({type: 'call_invited', created, data: {call_info: {
+		call_id: 'customer', from_number: '123', status: 'dialing', transfer_to: '2222',
+	}}})
+}
+
+test('a transfer invite retires the previous answer before its deadline', async () => {
+	const h = environment({connected: true, setupTimeoutMs: 1000})
+	h.emit({type: 'call_invited', created: 1, data: {call_info: {
+		call_id: 'customer', from_number: '123', status: 'dialing',
+	}}})
+	const stream = h.stream()
+	const result = h.rtc.answerCall('customer', stream)
+	await h.flush()
+	h.take('listen').cb('{}', 200)
+	await h.flush()
+	const answer = h.take('answer')
+	transferInvite(h, 3)
+	h.emit({type: 'call_ended', created: 2, data: {call_info: {call_id: 'customer', status: 'ended'}}})
+	await h.tick(1000)
+	assert.equal(h.rtc.matchCall('customer').status, 'dialing')
+	assert.equal((await result).error, 'replaced')
+	assert.equal(answer.aborted, true)
+	assert.equal(h.peers[0].signalingState, 'closed')
+	assert.equal(stream.getTracks()[0].readyState, 'ended')
+	assert.ok(h.requests.every(req => new URL(req.url).pathname !== '/wc/hangup'))
+	h.rtc.shutdown()
+})
+
+test('a transfer invite older than the joined event preserves the active answer', async () => {
+	const h = environment({connected: true})
+	const answer = h.rtc.answerCall('customer', h.stream())
+	await h.flush()
+	const listen = h.take('listen')
+	listen.cb('{}', 200)
+	await h.flush()
+	h.take('answer').cb('{"accepted":true}', 200)
+	await answer
+	h.emit({type: 'call_joined', created: 3, data: {call_info: {
+		call_id: 'customer', status: 'active', device_id: new URL(listen.url).searchParams.get('connection_id'),
+	}}})
+	transferInvite(h, 2)
+	assert.equal(h.rtc.matchCall('customer').status, 'active')
+	assert.equal((await h.rtc.answerCall('customer', h.stream())).body.accepted, true)
+	assert.equal(h.peers.length, 1)
+	assert.equal(h.peers[0].signalingState, 'stable')
+	h.rtc.shutdown()
+})
+
+test('a transfer invite in the same batch as hangup preserves the outbound result', async () => {
+	const h = environment({connected: true})
+	const result = h.rtc.makeCall('to', 'from', Promise.resolve(h.stream()), 'customer')
+	await h.flush()
+	h.take('listen').cb('{}', 200)
+	await h.flush()
+	h.take('call').cb('{"call_id":"customer","status":"active","direction":"outbound"}', 200)
+	await h.flush()
+	h.rtc.hangupCall('customer')
+	transferInvite(h, 3)
+	const call = await result
+	assert.equal(call.status, 'ended')
+	assert.equal(call.hangup_code, 'cancel')
+	assert.equal(call.direction, 'outbound')
+	assert.equal(h.rtc.matchCall('customer').status, 'dialing')
+	h.rtc.shutdown()
+})
+
+for (const ringing of [false, true]) {
+	test('the first realtime transfer invite preserves an answer already in progress, ringing=' + ringing, async () => {
+		const h = environment({connected: true})
+		const result = h.rtc.answerCall('customer', h.stream())
+		await h.flush()
+		const listen = h.take('listen')
+		if (ringing) h.emit({type: 'call_ringing', created: 4, data: {call_info: {
+			call_id: 'customer', status: 'dialing', device_id: new URL(listen.url).searchParams.get('connection_id'),
+		}}})
+		transferInvite(h, 3)
+		const duplicate = h.rtc.answerCall('customer', h.stream())
+		await h.flush()
+		assert.equal(h.peers.length, 1)
+		listen.cb('{}', 200)
+		await h.flush()
+		h.take('answer').cb('{"accepted":true}', 200)
+		for (const answer of await Promise.all([result, duplicate])) assert.equal(answer.body.accepted, true)
+		h.rtc.shutdown()
+	})
+}
+
+test('transfer resolves when A receives call_ended before the REFER response', async () => {
+	const h = environment({connected: true})
+	const joined = h.rtc.joinCall('customer', h.stream(), () => {})
+	await h.flush()
+	const listen = h.take('listen')
+	listen.cb('{}', 200)
+	await joined
+	const result = h.rtc.transferCall('2222', 'customer')
+	const refer = h.take('refer')
+	ended(h, listen, 'transferred')
+	refer.cb('{"transferred":true}', 200)
+	assert.equal((await result).body.transferred, true)
+	h.rtc.shutdown()
+})
+
+async function activePinnedCall(h) {
+	const joined = h.rtc.joinCall('customer', h.stream(), () => {})
+	await h.flush()
+	const listen = h.take('listen')
+	listen.cb('{"api_url":"https://node.subiz.com.vn/wc/"}', 200)
+	await joined
+	h.emit({type: 'call_joined', data: {call_info: {
+		call_id: 'customer', status: 'active', device_id: new URL(listen.url).searchParams.get('connection_id'),
+	}}})
+}
+
+for (const accepted of [true, false]) {
+	test('duplicate WebPhone answers share microphone and signaling result, accepted=' + accepted, async () => {
+		const h = environment({connected: true})
+		const phone = h.phone()
+		const first = phone.answerWebCall('incoming')
+		const second = phone.answerWebCall('incoming')
+		await h.flush()
+		assert.equal(h.micCalls(), 1)
+		h.take('listen').cb('{}', 200)
+		await h.flush()
+		const answer = h.take('answer')
+		answer.cb(accepted ? '{"accepted":true}' : 'answer_failed', accepted ? 200 : 409)
+		const results = await Promise.all([first, second])
+		for (const result of results) {
+			if (accepted) assert.equal(result.accepted, true)
+			else assert.equal(result.error, 'answer_failed')
+		}
+		if (accepted) {
+			assert.equal((await phone.answerWebCall('incoming')).accepted, true)
+			assert.equal(h.micCalls(), 1)
+		}
+		phone.hangupCall('incoming')
+		assert.ok(h.tracks.every(track => track.readyState === 'ended'))
+	})
+}
+
+test('a duplicate low-level answer releases extra tracks and preserves shared tracks', async () => {
+	const h = environment({connected: true})
+	const owned = h.stream()
+	const extra = h.stream()
+	const first = h.rtc.answerCall('incoming', Promise.resolve(owned))
+	const duplicate = h.rtc.answerCall('incoming', Promise.resolve({
+		getTracks: () => [...owned.getTracks(), ...extra.getTracks()],
+	}))
+	await h.flush()
+	h.take('listen').cb('{}', 200)
+	await h.flush()
+	h.take('answer').cb('{"accepted":true}', 200)
+	for (const result of await Promise.all([first, duplicate])) assert.equal(result.body.accepted, true)
+	assert.equal(extra.getTracks()[0].readyState, 'ended')
+	assert.equal(owned.getTracks()[0].readyState, 'live')
+	h.rtc.hangupCall('incoming')
+	assert.equal(owned.getTracks()[0].readyState, 'ended')
+	h.rtc.shutdown()
+})
+
+test('cleanup forgets an outbound call canceled before its HTTP response', async () => {
+	const h = environment({connected: true})
+	const result = h.rtc.makeCall('to', 'from', Promise.resolve(h.stream()), 'out')
+	await h.flush()
+	h.take('listen').cb('{}', 200)
+	await h.flush()
+	const request = h.take('call')
+	h.rtc.hangupCall('out')
+	request.cb('{"call_id":"out","status":"dialing"}', 200)
+	assert.equal((await result).hangup_code, 'cancel')
+	await h.tick(120000)
+	assert.equal(h.rtc.matchCall('out'), undefined)
+	await h.tick(120000)
+	assert.equal(h.events.filter(ev => ev.type === 'call_ended').length, 1)
+	h.rtc.shutdown()
+})
+
+test('a delayed dial snapshot preserves joined state and supplies missing metadata', async () => {
+	const h = environment({connected: true})
+	const result = h.rtc.makeCall('to', 'from', Promise.resolve(h.stream()), 'out')
+	await h.flush()
+	const listen = h.take('listen')
+	listen.cb('{}', 200)
+	await h.flush()
+	const request = h.take('call')
+	h.emit({type: 'call_joined', data: {call_info: {
+		call_id: 'out', device_id: new URL(listen.url).searchParams.get('connection_id'), status: 'active', answered: 123,
+	}}})
+	request.cb('{"call_id":"out","status":"dialing","answered":0,"from_number":"from"}', 200)
+	await h.flush()
+	const call = h.rtc.matchCall('out')
+	assert.equal(call.status, 'active')
+	assert.equal(call.answered, 123)
+	assert.equal(call.from_number, 'from')
+	ended(h, request)
+	assert.equal((await result).status, 'ended')
+	h.rtc.shutdown()
+})
+
+test('receiver quality waits for a stalled transport without an abort handle', async () => {
+	const h = environment()
+	const requests = []
+	const stop = require('./receiver-quality')(h.env, {}, (body, cb) => {
+		requests.push({body, cb})
+	})
+	await h.tick(21000)
+	assert.equal(requests.length, 1)
+	requests[0].cb('', 500)
+	await h.tick(2000)
+	assert.equal(requests.length, 2)
+	stop()
+	requests[1].cb('', 500)
+	await h.tick(5000)
+	assert.equal(requests.length, 2)
+	h.rtc.shutdown()
+})
+
+for (const reason of ['call_ended', 'shutdown', 'replaced']) {
+	test('DTMF settles during ' + reason + ' without waiting for the transport', async () => {
+		const h = environment({connected: true})
+		await activePinnedCall(h)
+		const first = h.rtc.sendDtmf('1', 'customer')
+		const second = h.rtc.sendDtmf('2', 'customer')
+		const pinned = h.take('dtmf')
+		const pending = h.take('dtmf')
+		pinned.cb('', -1)
+		await h.flush()
+		const fallback = h.take('dtmf')
+		assert.equal(new URL(fallback.url).hostname, 'callcenter.subiz.com.vn')
+		if (reason === 'shutdown') h.rtc.shutdown()
+		if (reason === 'call_ended') h.rtc.hangupCall('customer')
+		if (reason === 'replaced') h.rtc.joinCall('customer', h.stream(), () => {})
+		for (const result of await Promise.all([first, second])) assert.equal(result.error, reason)
+		assert.equal(fallback.aborted, true)
+		assert.equal(pending.aborted, true)
+		fallback.cb('{}', 200)
+		pending.cb('', -1)
+		assert.equal(h.requests.filter(r => new URL(r.url).pathname.endsWith('/dtmf')).length, 3)
+		h.rtc.shutdown()
+	})
+}
+
+test('a fresh transfer can be answered after a pre-muted invite ends', async () => {
+	const h = environment({connected: true})
+	const call = {call_id: 'customer', status: 'dialing', from_number: '123'}
+	h.emit({type: 'call_invited', created: 1, data: {call_info: {...call}}})
+	h.rtc.setCallMuted('customer', true)
+	h.rtc.hangupCall('customer')
+	assert.equal(h.rtc.debugState().sessions.customer, undefined)
+	h.emit({type: 'call_invited', created: 2, data: {call_info: {...call, transfer_to: '2222'}}})
+	const stream = h.stream()
+	const result = h.rtc.answerCall('customer', stream)
+	await h.flush()
+	h.take('listen').cb('{}', 200)
+	await h.flush()
+	h.take('answer').cb('{"accepted":true}', 200)
+	assert.equal((await result).body.accepted, true)
+	assert.equal(stream.getAudioTracks()[0].enabled, true)
+	h.rtc.shutdown()
+})
+
+for (const terminal of ['call_ended', 'call_invite_expired']) {
+	test('transfer invite must be newer than ' + terminal, () => {
+		const h = environment()
+		const call = {call_id: 'customer', status: 'dialing', from_number: '123'}
+		const invite = (created) => h.emit({type: 'call_invited', created, data: {call_info: {...call, transfer_to: '2222'}}})
+		h.emit({type: 'call_invited', created: 1, data: {call_info: {...call}}})
+		h.rtc.hangupCall('customer')
+		const status = terminal === 'call_ended' ? 'ended' : 'answered'
+		h.emit({type: terminal, created: 4, data: {call_info: {...call, status}}})
+		const count = h.events.length
+		invite(3)
+		invite(4)
+		assert.equal(h.events.length, count)
+		assert.equal(h.rtc.matchCall('customer').status, 'ended')
+		invite(5)
+		assert.equal(h.events.length, count + 1)
+		assert.equal(h.rtc.matchCall('customer').status, 'dialing')
+		h.rtc.shutdown()
+	})
+}
+
+for (const reinvited of [false, true]) {
+	test('hangup fallback respects the original leg, reinvited=' + reinvited, async () => {
+		const h = environment({connected: true})
+		await activePinnedCall(h)
+		const connId = h.rtc.debugState().sessions.customer.conn_id
+		h.rtc.hangupCall('customer')
+		const first = h.take('hangup')
+		if (reinvited) {
+			h.emit({type: 'call_invited', created: 3, data: {call_info: {
+				call_id: 'customer', status: 'dialing', transfer_to: '2222', from_number: '123',
+			}}})
+		}
+		first.cb('offline', -1)
+		const hangups = h.requests.filter((req) => new URL(req.url).pathname === '/wc/hangup')
+		assert.equal(hangups.length, reinvited ? 1 : 2)
+		assert.ok(connId)
+		for (const req of hangups) assert.equal(new URL(req.url).searchParams.get('connection_id'), connId)
+		if (!reinvited) assert.equal(new URL(hangups[1].url).hostname, 'callcenter.subiz.com.vn')
+		h.rtc.shutdown()
+	})
+}
+
+for (const timeoutOn of ['pinned host', 'gateway']) {
+	test('attended transfer deadline aborts the ' + timeoutOn + ' request and suppresses late retries', async () => {
+		const h = environment({connected: true})
+		await activePinnedCall(h)
+		const result = h.rtc.attendedTransfer('customer', 'start', '2222')
+		let pending = h.take('attended-transfer')
+		await h.tick(19000)
+		if (timeoutOn === 'gateway') {
+			pending.cb('offline', -1)
+			pending = h.take('attended-transfer')
+			assert.equal(new URL(pending.url).hostname, 'callcenter.subiz.com.vn')
+		}
+		await h.tick(1000)
+		assert.equal((await result).error, 'transfer_timeout')
+		assert.equal(pending.aborted, true)
+		const count = h.requests.length
+		pending.cb('offline', -1)
+		assert.equal(h.requests.length, count)
+		h.rtc.shutdown()
+		assert.equal(h.timerCount(), 0)
+	})
+}

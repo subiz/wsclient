@@ -41,7 +41,7 @@ function WebRTCConn(options) {
 	let dialingRequest = {}
 	let answerRequest = {}
 	let endRequest = {}
-	let callSeenAt = {}
+	let callLegs = Object.create(null)
 	let publish
 
 	// ICE consent is the primary liveness signal. RTP is only a secondary signal because
@@ -112,17 +112,21 @@ function WebRTCConn(options) {
 	// POST per-call: ưu tiên host đã pin; lỗi MẠNG (status 0/-1, không phải 4xx/5xx)
 	// thì bỏ pin và thử lại một lần qua gateway mặc định — gateway vẫn proxy về
 	// home được nên không bao giờ tệ hơn trước khi pin
-	let postPerCall = (callid, path, body, cb) => {
+	let postPerCall = (callid, path, body, cb, completeAfterHangup = false, send = callAPI) => {
 		if (dead) return cb && cb(jsonify({error: 'shutdown'}), -1)
 		let owner = getSessionByCall(callid)
 		let base = apiBaseFor(callid)
-		callAPI('post', base + path, body, (respBody, code) => {
-			if (dead || (owner && getSessionByCall(callid) !== owner)) return
+		send('post', base + path, body, (respBody, code) => {
+			if (dead || (owner && getSessionByCall(callid) !== owner)) {
+				// Successful REFER ends the initiating leg before its HTTP response can arrive.
+				if (completeAfterHangup) cb(respBody, code)
+				return
+			}
 			if ((!code || code < 0) && base != apiUrl) {
 				console.warn('[webrtc]', 'PINNED HOST UNREACHABLE -> FALLBACK GATEWAY', 'call_id', callid, base)
 				let session = getSessionByCall(callid)
 				if (session && session.apiBase == base) session.apiBase = undefined
-				return callAPI('post', apiUrl + path, body, cb || function () {})
+				return send('post', apiUrl + path, body, cb || function () {})
 			}
 			cb && cb(respBody, code)
 		})
@@ -174,13 +178,6 @@ function WebRTCConn(options) {
 		return session
 	}
 
-	let markSessionEnded = (callid) => {
-		let session = getSessionByCall(callid)
-		if (!session) return
-		session.status = 'ended'
-		session.cancelled = true
-	}
-
 	let applySessionMuted = (session) => {
 		if (!session || !session.localStream) return
 		session.localStream.getAudioTracks().forEach((track) => {
@@ -198,7 +195,8 @@ function WebRTCConn(options) {
 	}
 
 	let rememberCall = (callid) => {
-		if (callid && callSeenAt[callid] === undefined) callSeenAt[callid] = env.Date.now()
+		if (!callLegs[callid]) callLegs[callid] = {seenAt: env.Date.now(), boundaryAt: 0}
+		return callLegs[callid]
 	}
 
 	let expireCall = (call_info = {}) => {
@@ -316,7 +314,7 @@ function WebRTCConn(options) {
 			// session.peer !== peer: connection này đã bị thay bởi lần bind mới hơn —
 			// track của nó là track mồ côi, không được đưa lên UI
 			if (!session || session.peer !== peer || isCallEndedLocally(session.callid)) {
-				if (event.streams && event.streams[0]) stopStream(event.streams[0], connId)
+				if (event.streams && event.streams[0]) stopStream(event.streams[0])
 				return
 			}
 			if (event.streams && event.streams[0]) session.remoteStream = event.streams[0]
@@ -344,11 +342,8 @@ function WebRTCConn(options) {
 
 	// One operation spans microphone acquisition, subscription, SDP/ICE and the
 	// final signaling response. Its identity survives session replacement/cleanup.
-	let startOperation = (callid) => {
-		for (let previous of operations) {
-			if (previous.callid === callid) previous.cancel('replaced')
-		}
-		let op = {callid, waits: new Set(), aborters: new Set()}
+	let createOperation = (callid) => {
+		let op = {callid, leg: rememberCall(callid), waits: new Set(), aborters: new Set()}
 		op.check = () => {
 			if (dead || op.reason) throw operationError(op.reason || 'shutdown')
 			if (isCallEndedLocally(callid)) throw operationError('call_ended')
@@ -366,39 +361,36 @@ function WebRTCConn(options) {
 			for (let reject of op.waits) reject(operationError(reason))
 			op.waits.clear()
 		}
-		op.wait = (promise) => {
-			return new env.Promise((resolve, reject) => {
-				op.waits.add(reject)
-				env.Promise.resolve(promise).then(
-					(value) => {
-						op.waits.delete(reject)
-						try {
-							op.check()
-							resolve(value)
-						} catch (err) {
-							reject(err)
-						}
-					},
-					(err) => {
-						op.waits.delete(reject)
-						reject(err)
-					},
-				)
-				try {
+		op.wait = async (promise) => {
+			let cancelWait
+			try {
+				const value = await new env.Promise((resolve, reject) => {
+					cancelWait = reject
+					op.waits.add(cancelWait)
+					env.Promise.resolve(promise).then(resolve, reject)
 					op.check()
-				} catch (err) {
-					op.waits.delete(reject)
-					reject(err)
-				}
-			})
+				})
+				op.check()
+				return value
+			} finally {
+				op.waits.delete(cancelWait)
+			}
 		}
 		op.dispose = () => {
 			op.clearDeadline()
 			for (let abort of op.aborters) abort()
 			operations.delete(op)
 		}
-		op.timer = env.setTimeout(() => op.cancel('setup_timeout'), setupTimeoutMs)
 		operations.add(op)
+		return op
+	}
+
+	let startOperation = (callid) => {
+		for (let previous of operations) {
+			if (previous.callid === callid) previous.cancel('replaced')
+		}
+		let op = createOperation(callid)
+		op.timer = env.setTimeout(() => op.cancel('setup_timeout'), setupTimeoutMs)
 		return op
 	}
 
@@ -417,42 +409,32 @@ function WebRTCConn(options) {
 			}),
 		)
 
-	let requestForOperation = (op, url, body) => {
+	let requestForOperation = async (op, url, body) => {
 		op.check()
-		return op.wait(
-			new env.Promise((resolve, reject) => {
-				let settled = false
-				let transport
-				let abort = () => {
-					if (settled) return
-					settled = true
+		let transport
+		const abort = () => {
+			op.aborters.delete(abort)
+			try {
+				if (typeof transport === 'function') transport()
+				else transport?.abort?.()
+			} catch (err) {
+				reportCallbackError(err)
+			}
+		}
+		op.aborters.add(abort)
+		try {
+			const response = new env.Promise((resolve) => {
+				transport = callAPI('post', url, body, (body, code) => {
 					op.aborters.delete(abort)
-					try {
-						if (typeof transport === 'function') transport()
-						else if (transport && transport.abort) transport.abort()
-					} catch (err) {
-						reportCallbackError(err)
-					}
-				}
-				op.aborters.add(abort)
-				try {
-					transport = callAPI('post', url, body, (body, code) => {
-						if (settled) return
-						settled = true
-						op.aborters.delete(abort)
-						resolve({body, code})
-					})
-					// A custom transport may synchronously trigger shutdown before returning.
-					if (op.reason) {
-						if (typeof transport === 'function') transport()
-						else if (transport && transport.abort) transport.abort()
-					}
-				} catch (err) {
-					abort()
-					reject(err)
-				}
-			}),
-		)
+					resolve({body, code})
+				})
+			})
+			// A custom transport can cancel the operation before returning its abort handle.
+			if (op.reason) abort()
+			return await op.wait(response)
+		} finally {
+			op.aborters.delete(abort)
+		}
 	}
 
 	let postForOperation = async (op, path, body) => {
@@ -532,6 +514,7 @@ function WebRTCConn(options) {
 		op.check()
 		collect(talk ? 'join_call' : 'listen_call', op.callid, env.Date.now() - started)
 		if (out.code !== 200) throw operationError(out.body || 'listen_failed')
+		session.listenAccepted = true
 		pinSessionApiBase(session.connId, out.body)
 		startKeepalive(session)
 		while (true) {
@@ -567,13 +550,13 @@ function WebRTCConn(options) {
 	let failOperation = (op, err) => {
 		let reason = (err && (err.code || err.message)) || err || 'setup_failed'
 		let current = getSessionByCall(op.callid)
-		let replaced = reason === 'replaced' || (current && current.connId !== op.connId)
+		let replaced = reason === 'replaced' || callLegs[op.callid] !== op.leg || (current && current.connId !== op.connId)
 		let base = apiBaseFor(op.callid)
-		if (op.connId) cleanupCallConnection(op.callid, op.connId)
+		if (op.connId && current?.connId === op.connId) cleanupConnection(op.connId)
 		stopStream(op.stream)
 		if (!dead && !replaced && reason !== 'call_ended' && !isCallEndedLocally(op.callid)) {
 			expireCall({call_id: op.callid, hangup_code: String(reason)})
-			if (reason === 'setup_timeout' && op.connId) signalHangup(op.callid, base)
+			if (reason === 'setup_timeout' && op.connId) signalHangup(op.callid, base, op.leg, current?.listenAccepted ? op.connId : undefined)
 		}
 		return reason
 	}
@@ -581,9 +564,11 @@ function WebRTCConn(options) {
 	let readyToSendCandidateResolve = {}
 	let waitForRemoteDescription = {}
 	let negotiationQueue = {} // connId -> promise chain, xử lý tuần tự các renegotiation offer
-	let stopStream = (stream, connId) => {
+	let stopStream = (stream, retained) => {
 		if (!stream) return
+		let liveTracks = retained && retained.getTracks()
 		stream.getTracks().forEach((track) => {
+			if (liveTracks && liveTracks.includes(track)) return
 			try {
 				track.stop()
 				track.enabled = false
@@ -632,11 +617,10 @@ function WebRTCConn(options) {
 			} catch (e) {}
 		}
 
-		let localStream = session && session.localStream
-		let remoteStream = session && session.remoteStream
-		stopStream(localStream, connId)
-		stopStream(remoteStream, connId)
 		if (session) {
+			stopStream(session.localStream)
+			stopStream(session.remoteStream)
+			if (answerRequest[session.callid]?.connId === connId) delete answerRequest[session.callid]
 			session.peer = undefined
 			session.localStream = undefined
 			session.remoteStream = undefined
@@ -652,52 +636,25 @@ function WebRTCConn(options) {
 		}
 	}
 
-	let cleanupCallConnection = (callid, connId) => {
-		// An explicit connection ID is authoritative. Never replace it with a newer
-		// session's ID when a stale request or ICE waiter finishes.
-		let session = connId ? getSessionByConn(connId) : getSessionByCall(callid)
-		if (!session || session.callid !== callid) return
-		cleanupConnection(session.connId)
-	}
-
 	let cleanEndedCall = () => {
 		if (dead) return env.clearInterval(_endcalInterval)
-		Object.keys(endRequest).map((callid) => {
-			if (env.Date.now() - endRequest[callid] > 60000) delete endRequest[callid]
-		})
-
-		Object.keys(answerRequest).map((callid) => {
-			if (env.Date.now() - answerRequest[callid] > 60000) delete answerRequest[callid]
-		})
-
-		Object.keys(serverCalls).map((callid) => {
-			let call = serverCalls[callid]
-			if (!call) return delete serverCalls[callid]
-			if (call.status != 'ended') return
-			// call.ended có thể thiếu -> NaN > 60000 luôn false, entry không bao giờ được dọn
-			if (env.Date.now() - (call.ended || 0) > 60000) delete serverCalls[callid]
-		})
-
-		Object.keys(dialingRequest).map((callid) => {
-			let call = this.matchCall(callid)
-			if (!call) return delete dialingRequest[callid]
-			if (call.status != 'ended') return
-			if (env.Date.now() - (call.ended || 0) > 60000) delete dialingRequest[callid]
-		})
-
-		Object.keys(call2Connection).map((callid) => {
-			let call = this.matchCall(callid)
-			if (!call) return delete call2Connection[callid]
-			if (call.status != 'ended') return
-			if (env.Date.now() - (call.ended || 0) > 60000) delete call2Connection[callid]
-		})
-
-		Object.keys(callSeenAt).map((callid) => {
-			let call = serverCalls[callid] || dialingRequest[callid]
-			if (!call || (call.status == 'ended' && env.Date.now() - (call.ended || 0) > 60000)) {
-				delete callSeenAt[callid]
+		const cutoff = env.Date.now() - 60000
+		const expired = (call) => !call || (call.status === 'ended' && (call.ended || 0) < cutoff)
+		for (const [id, ended] of Object.entries(endRequest)) {
+			if (ended < cutoff) delete endRequest[id]
+		}
+		for (const [id, call] of Object.entries(serverCalls)) {
+			if (expired(call)) delete serverCalls[id]
+		}
+		for (const records of [dialingRequest, call2Connection]) {
+			for (const id of Object.keys(records)) {
+				if (expired(this.matchCall(id))) delete records[id]
 			}
-		})
+		}
+		for (const [id, leg] of Object.entries(callLegs)) {
+			if (serverCalls[id] || dialingRequest[id] || answerRequest[id] || getSessionByCall(id)) continue
+			if (leg.seenAt < cutoff) delete callLegs[id]
+		}
 	}
 	let _endcalInterval = env.setInterval(cleanEndedCall, 120000)
 
@@ -760,39 +717,47 @@ function WebRTCConn(options) {
 		Object.keys(calls).map((callid) => {
 			let call = calls[callid]
 			if (!call || call.status == 'ended' || getSessionByCall(callid)) return
-			rememberCall(callid)
+			let leg = rememberCall(callid)
 			let isInvite =
 				!call.status ||
 				call.status == 'new' ||
 				call.status == 'dialing' ||
 				call.status == 'ringing' ||
 				call.status == 'pending'
-			if (isInvite && now - callSeenAt[callid] > inviteStaleMs) {
+			if (isInvite && now - leg.seenAt > inviteStaleMs) {
 				expireCall({call_id: callid, hangup_code: 'invite_timeout'})
 			}
 		})
 	}
 	let _livenessInterval = env.setInterval(checkCallLiveness, 5000)
 
-	publish = (ev) => {
-		if (ev.type == 'call_ended') {
-			let callid = ev.data && ev.data.call_info && ev.data.call_info.call_id
-			let callInfo = ev.data && ev.data.call_info
-			let serverCall = serverCalls[callid] || {}
-			let connId = getConnIdByCall(callid) || (callInfo && callInfo.device_id) || serverCall.device_id
-			markSessionEnded(callid)
-			cleanupCallConnection(callid, connId)
-			// do not clean up this now or some functions cannot work after the call ended
-			// DONOT: delete call2Connection[callid]
-
-			for (let op of operations) {
-				if (op.callid === callid) op.cancel('call_ended')
-			}
+	let closeCallLeg = (callid, reason) => {
+		delete dialingRequest[callid]
+		delete answerRequest[callid]
+		let session = getSessionByCall(callid)
+		if (session?.connId) {
+			session.cancelled = true
+			session.status = 'ended'
+			cleanupConnection(session.connId, reason)
+		} else {
+			// A call muted before setup has no connection to close.
+			delete sessionsByCall[callid]
 		}
+		for (let op of operations) {
+			if (op.callid === callid) op.cancel(reason)
+		}
+	}
 
+	publish = (ev) => {
 		let direction = ev.data && ev.data.call_info && ev.data.call_info.direction
 		if (direction == 'incoming') ev.data.call_info.direction = 'inbound'
 		if (direction == 'outgoing') ev.data.call_info.direction = 'outbound'
+		if (ev.type == 'call_ended') {
+			let callid = ev.data.call_info.call_id
+			let leg = rememberCall(callid)
+			if (!leg.endedCall) leg.endedCall = Object.assign({}, ev.data.call_info, {status: 'ended'})
+			closeCallLeg(callid, 'call_ended')
+		}
 		onEvent && onEvent(ev)
 	}
 
@@ -810,47 +775,8 @@ function WebRTCConn(options) {
 		for (let callid of callids) expireCall({call_id: callid, hangup_code: 'shutdown'})
 	}
 
-	this.matchCall = (callid) => {
-		if (!callid || callid == '*' || callid == '-') {
-			let calls = Object.assign({}, serverCalls)
-			Object.keys(dialingRequest).map((callid) => {
-				let call = calls[callid]
-				if (!call && dialingRequest[callid]) {
-					calls[callid] = dialingRequest[callid]
-				}
-			})
-
-			Object.keys(calls).map((callid) => {
-				let call = calls[callid]
-				if (!endRequest[callid]) return
-				if (!call || call.status == 'ended') return
-				calls[callid] = Object.assign({}, call, {
-					call_id: callid,
-					ended: endRequest[callid],
-					status: 'ended',
-					hangup_code: 'cancel',
-				})
-			})
-
-			// copy-on-write: calls là shallow copy nên value vẫn trỏ vào object trong
-			// serverCalls/dialingRequest — mutate trực tiếp là sửa lén state của store
-			Object.keys(answerRequest).map((callid) => {
-				let call = calls[callid]
-				if (!call) return
-				calls[callid] = Object.assign({}, call, {answer_requested: answerRequest[callid]})
-			})
-
-			Object.keys(calls).map((callid) => {
-				let call = calls[callid]
-				let direction = call && call.direction
-				if (direction == 'incoming') calls[callid] = Object.assign({}, call, {direction: 'inbound'})
-				if (direction == 'outgoing') calls[callid] = Object.assign({}, call, {direction: 'outbound'})
-			})
-			return calls
-		}
-
-		let call = serverCalls[callid]
-		if (!call && dialingRequest[callid]) call = dialingRequest[callid]
+	let callSnapshot = (callid) => {
+		let call = serverCalls[callid] || dialingRequest[callid]
 		if (endRequest[callid] && call && call.status != 'ended') {
 			call = Object.assign({}, call, {
 				call_id: callid,
@@ -859,13 +785,21 @@ function WebRTCConn(options) {
 				hangup_code: 'cancel',
 			})
 		}
-		if (answerRequest[callid]) call = Object.assign({}, call, {answer_requested: answerRequest[callid]})
+		if (answerRequest[callid]) call = Object.assign({}, call, {answer_requested: answerRequest[callid].requestedAt})
 		let direction = call && call.direction
 		// copy-on-write: call có thể vẫn là object gốc trong serverCalls/dialingRequest
 		if (direction == 'incoming') call = Object.assign({}, call, {direction: 'inbound'})
 		if (direction == 'outgoing') call = Object.assign({}, call, {direction: 'outbound'})
 
 		return call
+	}
+
+	this.matchCall = (callid) => {
+		if (callid && callid !== '*' && callid !== '-') return callSnapshot(callid)
+		const calls = {}
+		const ids = new Set([...Object.keys(serverCalls), ...Object.keys(dialingRequest)])
+		for (const id of ids) calls[id] = callSnapshot(id)
+		return calls
 	}
 
 	// debug only, dump internal state so we can see why a call disappears from the store
@@ -1029,26 +963,39 @@ function WebRTCConn(options) {
 		let call_info = ev.data.call_info || {}
 		let callid = call_info.call_id
 		if (!callid) return
-		rememberCall(callid)
+		let leg = rememberCall(callid)
 		let type = ev.type
+		if (ev.created && ev.created < leg.boundaryAt) return
 		if (type === 'call_invited') {
 			if (agid == call_info.from_number) return // ignore our own invite
+			if (call_info.transfer_to && ev.created) {
+				// A transfer rings a fresh leg of the same customer call. A previous
+				// decline on this device must not suppress the new invitation.
+				if (ev.created <= leg.boundaryAt) return
+				// An answer started from a push notification can precede its first realtime invite.
+				if (serverCalls[callid] || dialingRequest[callid] || leg.endedCall) {
+					closeCallLeg(callid, 'replaced')
+					delete call2Connection[callid]
+					delete endRequest[callid]
+					leg = {seenAt: env.Date.now()}
+					callLegs[callid] = leg
+				}
+				leg.boundaryAt = ev.created
+			}
 			serverCalls[callid] = call_info
 			return publish(ev)
 		}
 
-		if (type == 'call_ended') {
+		if (type === 'call_ended' || type === 'call_invite_expired') {
+			if (type === 'call_invite_expired' && getSessionByConn(call_info.device_id)) return
+			// Only server timestamps order events. A local decline uses the device clock.
+			if (ev.created) leg.boundaryAt = ev.created
+			leg.seenAt = env.Date.now()
 			let wasEnded = isCallEndedLocally(callid)
 			serverCalls[callid] = call_info
+			if (type === 'call_invite_expired') return publish(Object.assign({}, ev, {type: 'call_ended'}))
 			if (wasEnded) return // already ended and published locally, ignore duplicate server event
 			return publish(ev)
-		}
-
-		if (ev.type === 'call_invite_expired') {
-			if (getSessionByConn(call_info.device_id)) return // this call invitation is expired by us => ignore
-			serverCalls[callid] = call_info
-			publish(Object.assign({}, ev, {type: 'call_ended'})) // fake ended call
-			return
 		}
 
 		let connId = call_info.device_id
@@ -1058,6 +1005,7 @@ function WebRTCConn(options) {
 		if (type == 'call_ringing' || type == 'call_joined') {
 			session = bindSessionConnection(callid, connId, peer)
 			if (!session) return
+			if (ev.created) leg.boundaryAt = ev.created
 			session.status = call_info.status
 			serverCalls[callid] = call_info
 			return publish(ev)
@@ -1073,7 +1021,6 @@ function WebRTCConn(options) {
 		if (!streamPm || !streamPm.then) return {error: 'no_stream'}
 		let op = startOperation(callid)
 		let now = env.Date.now()
-		rememberCall(callid)
 		let call = {
 			account_id: accid,
 			call_id: callid,
@@ -1105,28 +1052,34 @@ function WebRTCConn(options) {
 			let body = parseJSON(out.body)
 			pinSessionApiBase(session.connId, body)
 			if (body && body.call_id) {
-				serverCalls[callid] = body
+				let current = serverCalls[callid]
+				// call_joined can arrive before the HTTP snapshot taken at dial time.
+				serverCalls[callid] = current?.status === 'active' && body.status !== 'ended'
+					? Object.assign({}, body, current)
+					: body
 				delete dialingRequest[callid]
 			}
 			op.clearDeadline() // The call can now last indefinitely, until an end event.
 			if (body && body.status === 'ended') {
 				publish({created: env.Date.now(), type: 'call_ended', data: {call_info: body}})
-				return this.matchCall(callid)
+				return op.leg.endedCall
 			}
 			await op.wait(new env.Promise(() => {})) // publish(call_ended) settles this wait
 		} catch (err) {
 			let reason = failOperation(op, err)
-			return reason === 'call_ended' ? getLocalEndedCall(callid) : {error: reason}
+			return reason === 'call_ended' ? op.leg.endedCall || getLocalEndedCall(callid) : {error: reason}
 		} finally {
 			op.dispose()
 		}
 	}
 
-	let signalHangup = (callid, base) => {
+	let signalHangup = (callid, base, leg, connId) => {
+		if (callLegs[callid] !== leg) return
 		let path = `hangup?x-access-token=${access_token}&call_id=${callid}&account_id=${accid}`
+		if (connId) path += '&connection_id=' + encodeURIComponent(connId)
 		try {
 			callAPI('post', base + path, undefined, (body, code) => {
-				if (!dead && (!code || code < 0) && base !== apiUrl) {
+				if (!dead && callLegs[callid] === leg && (!code || code < 0) && base !== apiUrl) {
 					try {
 						callAPI('post', apiUrl + path, undefined, () => {})
 					} catch (err) {
@@ -1148,8 +1101,11 @@ function WebRTCConn(options) {
 		call.hangup_code = 'cancel'
 		call.ended = env.Date.now()
 		let hangupBase = apiBaseFor(callid)
+		let session = getSessionByCall(callid)
+		let connId = session?.listenAccepted ? session.connId : undefined
+		let leg = rememberCall(callid)
 		publish({created: env.Date.now(), type: 'call_ended', data: {call_info: Object.assign({}, call)}})
-		signalHangup(callid, hangupBase)
+		signalHangup(callid, hangupBase, leg, connId)
 	}
 
 	let join = async (callid, stream, cb, talk) => {
@@ -1176,17 +1132,14 @@ function WebRTCConn(options) {
 	this.listenCall = (callid, cb) => join(callid, undefined, cb, false)
 	this.joinCall = (callid, stream, cb) => join(callid, stream, cb, true)
 
-	this.answerCall = async (callid, stream) => {
-		if (dead || isCallEndedLocally(callid)) {
-			env.Promise.resolve(stream).then(stopStream, reportCallbackError)
-			return {error: dead ? 'shutdown' : 'call_ended'}
-		}
-		if (answerRequest[callid]) return {body: this.matchCall(callid) || {call_id: callid}}
-		let op = startOperation(callid)
-		answerRequest[callid] = env.Date.now()
-		publish({created: env.Date.now(), type: 'call_ringing', data: {call_info: {call_id: callid}}})
+	let performAnswer = async (op, source) => {
+		const {callid} = op
 		try {
-			stream = await acquireStream(op, stream)
+			if (typeof source === 'function') {
+				op.check()
+				source = source()
+			}
+			let stream = await acquireStream(op, source)
 			let session = await connectOperation(op, stream, true)
 			op.check()
 			let path = `answer?x-access-token=${access_token}&connection_id=${session.connId}&call_id=${callid}&account_id=${accid}`
@@ -1195,27 +1148,108 @@ function WebRTCConn(options) {
 			if (out.code !== 200) throw operationError(out.body || 'answer_failed')
 			return {body: parseJSON(out.body)}
 		} catch (err) {
-			delete answerRequest[callid]
-			let reason = failOperation(op, err)
-			return {error: reason}
+			if (answerRequest[callid] === op) delete answerRequest[callid]
+			return {error: failOperation(op, err)}
 		} finally {
 			op.dispose()
 		}
 	}
 
-	this.sendDtmf = (key, callid) =>
-		new env.Promise((rs) => {
-			if (!callid) return rs({body: {}})
-			let connId = getConnIdByCall(callid)
-			if (!connId) return rs({body: {}})
-			let path = `dtmf?x-access-token=${access_token}&connection_id=${connId}&call_id=${callid}&key=${encodeURIComponent(
-				key,
-			)}&account_id=${accid}`
-			postPerCall(callid, path, undefined, (body, code) => {
-				body = parseJSON(body)
-				return code != 200 ? rs({error: body}) : rs({body})
-			})
+	this.answerCall = async (callid, source) => {
+		if (dead || isCallEndedLocally(callid)) {
+			if (typeof source !== 'function') env.Promise.resolve(source).then(stopStream, reportCallbackError)
+			return {error: dead ? 'shutdown' : 'call_ended'}
+		}
+		const previous = answerRequest[callid]
+		if (previous) {
+			// A caller-supplied stream can share tracks with the first answer.
+			if (typeof source !== 'function') {
+				env.Promise.all([source, previous.stream || previous.answerResult])
+					.then(([extra]) => stopStream(extra, previous.stream))
+					.catch(reportCallbackError)
+			}
+			return previous.answerResult
+		}
+		const op = startOperation(callid)
+		// A ringing listener can answer again synchronously. Share the result before notifying it.
+		let resolveAnswer
+		op.answerResult = new env.Promise((resolve) => { resolveAnswer = resolve })
+		op.requestedAt = env.Date.now()
+		answerRequest[callid] = op
+		publish({created: op.requestedAt, type: 'call_ringing', data: {call_info: {call_id: callid}}})
+		resolveAnswer(performAnswer(op, source))
+		return op.answerResult
+	}
+
+	this.sendDtmf = async (key, callid) => {
+		if (dead) return {error: 'shutdown'}
+		if (isCallEndedLocally(callid)) return {error: 'call_ended'}
+		let connId = getSessionByCall(callid)?.connId
+		if (!connId) return {body: {}}
+		let op = createOperation(callid)
+		op.connId = connId
+		try {
+			let path = `dtmf?x-access-token=${access_token}&connection_id=${connId}&call_id=${callid}&key=${encodeURIComponent(key)}&account_id=${accid}`
+			let out = await postForOperation(op, path)
+			op.check()
+			let body = parseJSON(out.body)
+			return out.code === 200 ? {body} : {error: body}
+		} catch (err) {
+			return {error: err.code || err.message || 'dtmf_failed'}
+		} finally {
+			op.dispose()
+		}
+	}
+
+	this.attendedTransfer = (callid, action, number, consultationId) => {
+		let connId = getConnIdByCall(callid)
+		if (!connId || dead || isCallEndedLocally(callid) || this.matchCall(callid)?.status !== 'active') {
+			return env.Promise.resolve({error: 'unknown_connection'})
+		}
+		let path = 'attended-transfer?account_id=' + encodeURIComponent(accid) +
+			'&call_id=' + encodeURIComponent(callid) + '&connection_id=' + encodeURIComponent(connId) +
+			'&x-access-token=' + encodeURIComponent(access_token) + '&action=' + encodeURIComponent(action)
+		if (number) path += '&number=' + encodeURIComponent(number)
+		if (consultationId) path += '&consultation_id=' + encodeURIComponent(consultationId)
+		return new env.Promise((resolve) => {
+			const timeoutMs = 20000
+			const deadline = env.Date.now() + timeoutMs
+			let pending
+			const timeout = () => {
+				const handle = pending && pending.handle
+				pending = undefined
+				env.clearTimeout(timer)
+				resolve({error: 'transfer_timeout'})
+				if (typeof handle === 'function') protect(handle)()
+				else if (handle && handle.abort) protect(() => handle.abort())()
+			}
+			const timer = env.setTimeout(timeout, timeoutMs)
+			const send = (method, url, body, cb) => {
+				if (env.Date.now() >= deadline) return timeout()
+				// A synchronous pinned-host failure can start the fallback before callAPI returns.
+				const attempt = {}
+				pending = attempt
+				try {
+					attempt.handle = callAPI(method, url, body, (raw, code) => {
+						if (pending !== attempt) return
+						if (env.Date.now() >= deadline) return timeout()
+						pending = undefined
+						cb(raw, code)
+					})
+				} catch (err) {
+					if (pending !== attempt) return
+					pending = undefined
+					env.clearTimeout(timer)
+					resolve({error: 'transfer_failed'})
+				}
+			}
+			postPerCall(callid, path, undefined, (raw, code) => {
+				env.clearTimeout(timer)
+				let state = parseJSON(raw)
+				resolve(code === 200 && state && state.phase ? state : {error: (state && state.error) || 'transfer_failed'})
+			}, true, send)
 		})
+	}
 
 	this.transferCall = (tonumber, callid) =>
 		new env.Promise((rs) => {
@@ -1230,7 +1264,7 @@ function WebRTCConn(options) {
 				collect('transfer_call', callid, env.Date.now() - start)
 				body = parseJSON(body)
 				return code != 200 ? rs({error: body}) : rs({body})
-			})
+			}, true)
 		})
 
 	this.setCallMuted = (callid, muted) => {
