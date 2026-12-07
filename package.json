@@ -1,6 +1,6 @@
 {
 	"name": "@subiz/wsclient",
-	"version": "4.0.41",
+	"version": "4.0.42",
 	"main": "realtime.js",
 	"files": [
 		"realtime.js",

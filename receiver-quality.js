@@ -39,10 +39,18 @@ function receiverSample(reports, current, before, at, clockError) {
 	}
 }
 
-module.exports = function startReceiverQuality(env, peer, post) {
-	let previous, clock, pending
+// While the call is still ringing the server answers 409 not_active, and Chrome
+// logs each reply as a console error. isActive (optional) reports the client's
+// view of the call. While it is false, only a rare probe is sent, because a lost
+// call_joined event or a monitoring leg must not silence quality for the whole
+// call. The server's answer is authoritative: a 200 keeps uploads going.
+const inactiveProbeMs = 15000
+
+module.exports = function startReceiverQuality(env, peer, post, isActive) {
+	let previous, clock, pending, probeAt
 	let reading = false
 	let stopped = false
+	let accepted = false
 	let retryAt = 0
 	const now = () => env.Date.now()
 
@@ -65,6 +73,7 @@ module.exports = function startReceiverQuality(env, peer, post) {
 				if (pending !== request || stopped) return
 				pending = undefined
 				const arrived = now()
+				accepted = code === 200
 				if (code !== 200) {
 					clock = previous = undefined
 					retryAt = arrived + (code === 404 || code === 405 ? 30000 : 2000)
@@ -94,6 +103,16 @@ module.exports = function startReceiverQuality(env, peer, post) {
 		if (stopped || reading || now() < retryAt) return
 		if (pending?.abort && now() - pending.sent >= 4000) cancelRequest()
 		if (pending) return
+		if (!isActive || accepted || isActive()) {
+			probeAt = undefined
+		} else {
+			if (probeAt === undefined) probeAt = now() + inactiveProbeMs
+			if (now() < probeAt) {
+				clock = previous = undefined
+				return
+			}
+			probeAt = now() + inactiveProbeMs
+		}
 		if (!clock) return send({kind: 'clock'})
 		reading = true
 		try {

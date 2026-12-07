@@ -863,6 +863,11 @@ for (const direction of ['inbound', 'outbound']) {
 		listen.cb(JSON.stringify({api_url: 'https://home.subiz.com.vn/wc/'}), 200)
 		await h.flush()
 		h.take(direction === 'inbound' ? 'answer' : 'call').cb('{}', 200)
+		await h.tick(3000)
+		assert.equal(h.requests.filter((r) => new URL(r.url).pathname === '/wc/quality').length, 0)
+		h.emit({type: 'call_joined', data: {call_info: {
+			call_id: 'quality-call', status: 'active', direction, device_id: new URL(listen.url).searchParams.get('connection_id'),
+		}}})
 		await h.tick(1000)
 		const first = h.take('quality')
 		assert.equal(JSON.parse(first.body).kind, 'clock')
@@ -1107,6 +1112,63 @@ test('a delayed dial snapshot preserves joined state and supplies missing metada
 	ended(h, request)
 	assert.equal((await result).status, 'ended')
 	h.rtc.shutdown()
+})
+
+test('receiver quality stays silent until the call is active', async () => {
+	const h = environment()
+	const requests = []
+	let active = false
+	const stop = require('./receiver-quality')(h.env, {}, (body, cb) => {
+		requests.push({body, cb})
+	}, () => active)
+	await h.tick(5000)
+	assert.equal(requests.length, 0)
+	active = true
+	await h.tick(1000)
+	assert.equal(requests.length, 1)
+	assert.deepEqual(requests[0].body, {kind: 'clock'})
+	stop()
+	h.rtc.shutdown()
+})
+
+test('receiver quality probes rarely while inactive and trusts the server once accepted', async () => {
+	const h = environment()
+	const requests = []
+	const now = h.env.Date.now()
+	const peer = {getStats: async () => new Map([['in', {
+		id: 'in', type: 'inbound-rtp', kind: 'audio', ssrc: 1, timestamp: h.env.Date.now(), packetsReceived: h.env.Date.now() - now,
+	}]])}
+	const stop = require('./receiver-quality')(h.env, peer, (body, cb) => {
+		requests.push({body, cb})
+	}, () => false)
+	await h.tick(15000)
+	assert.equal(requests.length, 0)
+	await h.tick(1000)
+	assert.equal(requests.length, 1)
+	requests[0].cb('{"error":"not_active"}', 409)
+	await h.tick(14000)
+	assert.equal(requests.length, 1)
+	await h.tick(1000)
+	assert.equal(requests.length, 2)
+	const local = h.env.Date.now()
+	requests[1].cb(JSON.stringify({server_ms: local, connected_ms: local - 60000}), 200)
+	await h.tick(3000)
+	assert.ok(requests.slice(2).some((r) => r.body.kind === 'sample'))
+	stop()
+	h.rtc.shutdown()
+})
+
+test('mute survives an answer that replaces a listen still in setup', async () => {
+	const h = environment()
+	h.rtc.listenCall('monitored', () => {})
+	await h.flush()
+	h.rtc.setCallMuted('monitored', true)
+	const result = h.rtc.answerCall('monitored', h.stream())
+	await h.flush()
+	assert.equal(h.rtc.isCallMuted('monitored'), true)
+	assert.equal(h.peers.at(-1).getSenders().every((s) => !s.track || s.track.enabled === false), true)
+	h.rtc.shutdown()
+	await result
 })
 
 test('receiver quality waits for a stalled transport without an abort handle', async () => {

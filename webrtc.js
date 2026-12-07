@@ -299,7 +299,8 @@ function WebRTCConn(options) {
 		// hoặc retry join): phải đóng connection cũ trước khi bind cái mới — peer bị
 		// thay không tự chết, ICE/mic của nó tiếp tục chạy (leak)
 		let prev = getSessionByCall(callid)
-		let prevMuted = prev && prev.muted
+		// A replaced setup may already have removed its session. The operation kept its mute state.
+		let prevMuted = prev ? prev.muted : op.muted
 		if (prev && prev.peer && prev.connId && prev.connId != connId) {
 			cleanupConnection(prev.connId, 'replaced')
 		}
@@ -390,6 +391,8 @@ function WebRTCConn(options) {
 			if (previous.callid === callid) previous.cancel('replaced')
 		}
 		let op = createOperation(callid)
+		// The replaced operation's cleanup can delete the session before this one binds a connection.
+		op.muted = getSessionByCall(callid)?.muted
 		op.timer = env.setTimeout(() => op.cancel('setup_timeout'), setupTimeoutMs)
 		return op
 	}
@@ -540,8 +543,11 @@ function WebRTCConn(options) {
 			const path = 'quality?x-access-token=' + encodeURIComponent(access_token) +
 				'&connection_id=' + encodeURIComponent(session.connId) + '&call_id=' + encodeURIComponent(op.callid) +
 				'&account_id=' + encodeURIComponent(accid)
-			session.stopQuality = startReceiverQuality(env, session.peer, (body, cb) =>
-				callAPI('post', apiBaseFor(session.callid) + path, jsonify(body), cb),
+			session.stopQuality = startReceiverQuality(
+				env,
+				session.peer,
+				(body, cb) => callAPI('post', apiBaseFor(session.callid) + path, jsonify(body), cb),
+				() => serverCalls[op.callid]?.status === 'active',
 			)
 		}
 		return session
