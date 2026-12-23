@@ -35,6 +35,12 @@ function WebRTCConn(options) {
 			return env.JSON.stringify(str)
 		} catch (e) {}
 	}
+	// A refused request answers {"error": code}; callers and the UI key on that code.
+	let responseError = (body, fallback) => {
+		let data = typeof body === 'string' ? parseJSON(body) : body
+		let code = data && data.error
+		return typeof code === 'string' && code ? code : fallback
+	}
 	let serverCalls = {}
 	// Every per-call request carries the same identity. Values are always encoded:
 	// call IDs and tokens come from outside this module.
@@ -235,15 +241,24 @@ function WebRTCConn(options) {
 		session.disconnectedAt = undefined
 	}
 
+	// The server counts this connection as a party to the call once it is the caller's,
+	// or once an answer was sent for it. Ending such a call here must tell the server,
+	// or the other party waits on dead air until ICE times out there. An invitation
+	// that was never answered is left alone: releasing it declines the call on every
+	// device of this agent.
+	let ownsServerCall = (session) => !!session && !!session.listenAccepted && !!(session.outbound || session.answerSent)
+
 	let expireTransportSession = (session, hangupCode) => {
 		if (!session || session.transportEnded || isCallEndedLocally(session.callid)) return
 		session.transportEnded = true
 		clearDisconnectTimer(session)
+		let release = ownsServerCall(session) && [session.callid, apiBaseFor(session.callid), rememberCall(session.callid), session.connId]
 		expireCall({
 			call_id: session.callid,
 			device_id: session.connId,
 			hangup_code: hangupCode,
 		})
+		if (release) signalHangup(...release)
 	}
 
 	let handlePeerStateChange = (callid, connId, peer) => {
@@ -514,7 +529,9 @@ function WebRTCConn(options) {
 		op.stream = stream
 		let session = initSession(op.callid, op)
 		session.localStream = stream
+		session.outbound = !!dial // only makeCall dials
 		applySessionMuted(session)
+		// Older servers deliver the offer only on this topic, so it must be live before listen.
 		let subscribed = await op.wait(
 			realtime.subscribe([`webrtc.account.${accid}.agent.${agid}.webrtc_connection.${session.connId}`]),
 		)
@@ -528,10 +545,13 @@ function WebRTCConn(options) {
 		let out = await requestForOperation(op, url)
 		op.check()
 		collect(talk ? 'join_call' : 'listen_call', op.callid, env.Date.now() - started)
-		if (out.code !== 200) throw operationError(out.body || 'listen_failed')
+		if (out.code !== 200) throw operationError(responseError(out.body, 'listen_failed'))
 		session.listenAccepted = true
-		pinSessionApiBase(session.connId, out.body)
+		let listened = parseJSON(out.body)
+		pinSessionApiBase(session.connId, listened)
 		startKeepalive(session)
+		// A current server returns the offer here, so media setup no longer waits for realtime.
+		if (listened && listened.offer && listened.offer.sdp) applyOffer(session.connId, listened.offer)
 		while (true) {
 			op.check()
 			let peer = session.peer
@@ -568,13 +588,16 @@ function WebRTCConn(options) {
 		let current = getSessionByCall(op.callid)
 		let replaced = reason === 'replaced' || callLegs[op.callid] !== op.leg || (current && current.connId !== op.connId)
 		let base = apiBaseFor(op.callid)
+		let owned = current?.connId === op.connId && ownsServerCall(current)
 		if (op.connId && current?.connId === op.connId) cleanupConnection(op.connId)
 		stopStream(op.stream)
 		if (!dead && !replaced && reason !== 'call_ended' && !isCallEndedLocally(op.callid)) {
 			expireCall({call_id: op.callid, hangup_code: String(reason)})
 			// The server still holds a connection that will never carry media. Release it.
 			let abandoned = reason === 'setup_timeout' || reason === 'finish_failed' || reason === 'negotiation_failed'
-			if (abandoned && op.connId) signalHangup(op.callid, base, op.leg, current?.listenAccepted ? op.connId : undefined)
+			// A lost /call or /answer response leaves the outcome unknown: the server may be
+			// ringing the customer, or may have bridged them to this closed connection.
+			if ((abandoned || owned) && op.connId) signalHangup(op.callid, base, op.leg, current?.listenAccepted ? op.connId : undefined)
 		}
 		return reason
 	}
@@ -797,6 +820,10 @@ function WebRTCConn(options) {
 		if (dead) return
 		dead = true
 		let callids = new Set(Object.keys(sessionsByCall))
+		let releases = Object.keys(sessionsByConn)
+			.map((connId) => sessionsByConn[connId])
+			.filter(ownsServerCall)
+			.map((session) => [session.callid, apiBaseFor(session.callid), rememberCall(session.callid), session.connId])
 		env.clearInterval(_livenessInterval)
 		env.clearInterval(_endcalInterval)
 		for (let op of operations) {
@@ -805,6 +832,8 @@ function WebRTCConn(options) {
 		}
 		Object.keys(sessionsByConn).map((connId) => cleanupConnection(connId, 'shutdown'))
 		for (let callid of callids) expireCall({call_id: callid, hangup_code: 'shutdown'})
+		// Closing the peers ends these calls here; the server must not keep the other party waiting.
+		for (let release of releases) signalHangup(...release)
 	}
 
 	let callSnapshot = (callid) => {
@@ -886,6 +915,78 @@ function WebRTCConn(options) {
 
 	this.expireCall = expireCall
 
+	// applyOffer answers a server offer. negid is the realtime event that carried it,
+	// absent for the offer of a listen response.
+	let applyOffer = (connId, offer, negid) => {
+		let session = getSessionByConn(connId)
+		let peer = session && session.peer
+		if (!offer || !peer || isCallEndedLocally(session && session.callid)) return
+		// A current server sends the first offer twice: with the listen response and
+		// over realtime. Answering it again would renegotiate a settled connection.
+		if (session.offerSdp === offer.sdp) return
+		session.offerSdp = offer.sdp
+		// Xử lý TUẦN TỰ các offer trên cùng connection: 2 offer chồng nhau mà cùng
+		// setRemoteDescription là dính InvalidStateError (glare). Re-fetch session/
+		// peer bên trong vì đến lượt chạy thì connection có thể đã bị thay/đóng.
+		let handleOffer = () => {
+			let session = getSessionByConn(connId)
+			let peer = session && session.peer
+			if (!peer || isCallEndedLocally(session.callid)) return
+			return peer
+				.setRemoteDescription(offer)
+				.then(() => {
+					let resolveReadyToSendCandidate = readyToSendCandidateResolve[connId]
+					session = getSessionByConn(connId)
+					if (!session || isCallEndedLocally(session.callid) || !resolveReadyToSendCandidate) return
+					resolveReadyToSendCandidate()
+					peer = session.peer
+					let stream = session.localStream
+					if (!peer) return
+					stream &&
+						stream.getTracks().forEach((track) => {
+							let replaced = false
+							peer.getSenders().forEach((sender) => {
+								if (!sender.track) return
+								if (sender.track.kind != track.kind) return
+								sender.replaceTrack(track)
+								replaced = true
+							})
+
+							if (!replaced) {
+								peer.addTrack(track, stream)
+							}
+						})
+					return peer.createAnswer()
+				})
+				.then((answer) => {
+					if (!answer) return
+					session = getSessionByConn(connId)
+					peer = session && session.peer
+					if (!peer || isCallEndedLocally(session && session.callid)) return
+					return peer.setLocalDescription(answer).then(() => {
+						if (
+							dead ||
+							getSessionByConn(connId) !== session ||
+							session.peer !== peer ||
+							isCallEndedLocally(session.callid)
+						)
+							return
+						// call_id: server dùng để log theo cuộc gọi
+						let path = 'finish?' + callQuery(session.callid, connId) + `&version=2&negotiation_id=${enc(negid)}`
+						postPerCall(session.callid, path, jsonify(answer), function (body, code) {
+							if (code === 200) return
+							console.error('[webrtc]', 'CANNOT FINISH', connId, code, body)
+							failSetup(connId, 'finish_failed')
+						})
+					})
+				})
+		}
+		negotiationQueue[connId] = (negotiationQueue[connId] || env.Promise.resolve()).then(handleOffer).catch((err) => {
+			console.error('[webrtc]', 'NEGOTIATION FAILED', connId, err)
+			failSetup(connId, 'negotiation_failed')
+		})
+	}
+
 	realtime.onEvent((ev) => {
 		if (dead) return
 		if (!ev || !ev.type || !ev.data) return
@@ -922,73 +1023,8 @@ function WebRTCConn(options) {
 		if (ev.type == 'webrtc_negotiation_offered') {
 			let jsonoffer = ev && ev.data && ev.data.webrtc_message && ev.data.webrtc_message.offer
 			let connId = ev && ev.data && ev.data.webrtc_message && ev.data.webrtc_message.connection_id
-			let session = getSessionByConn(connId)
-			let peer = session && session.peer
-			if (!peer || isCallEndedLocally(session && session.callid)) return
-			let negid = ev.id
 			// let negid = ev && ev.data && ev.data.webrtc_message && ev.data.webrtc_message.negotiation_id
-			let offer = parseJSON(jsonoffer)
-			if (!offer) return
-			// Xử lý TUẦN TỰ các offer trên cùng connection: 2 offer chồng nhau mà cùng
-			// setRemoteDescription là dính InvalidStateError (glare). Re-fetch session/
-			// peer bên trong vì đến lượt chạy thì connection có thể đã bị thay/đóng.
-			let handleOffer = () => {
-				let session = getSessionByConn(connId)
-				let peer = session && session.peer
-				if (!peer || isCallEndedLocally(session.callid)) return
-				return peer
-					.setRemoteDescription(offer)
-					.then(() => {
-						let resolveReadyToSendCandidate = readyToSendCandidateResolve[connId]
-						session = getSessionByConn(connId)
-						if (!session || isCallEndedLocally(session.callid) || !resolveReadyToSendCandidate) return
-						resolveReadyToSendCandidate()
-						peer = session.peer
-						let stream = session.localStream
-						if (!peer) return
-						stream &&
-							stream.getTracks().forEach((track) => {
-								let replaced = false
-								peer.getSenders().forEach((sender) => {
-									if (!sender.track) return
-									if (sender.track.kind != track.kind) return
-									sender.replaceTrack(track)
-									replaced = true
-								})
-
-								if (!replaced) {
-									peer.addTrack(track, stream)
-								}
-							})
-						return peer.createAnswer()
-					})
-					.then((answer) => {
-						if (!answer) return
-						session = getSessionByConn(connId)
-						peer = session && session.peer
-						if (!peer || isCallEndedLocally(session && session.callid)) return
-						return peer.setLocalDescription(answer).then(() => {
-							if (
-								dead ||
-								getSessionByConn(connId) !== session ||
-								session.peer !== peer ||
-								isCallEndedLocally(session.callid)
-							)
-								return
-							// call_id: server dùng để log theo cuộc gọi
-							let path = 'finish?' + callQuery(session.callid, connId) + `&version=2&negotiation_id=${enc(negid)}`
-							postPerCall(session.callid, path, jsonify(answer), function (body, code) {
-								if (code === 200) return
-								console.error('[webrtc]', 'CANNOT FINISH', connId, code, body)
-								failSetup(connId, 'finish_failed')
-							})
-						})
-					})
-			}
-			negotiationQueue[connId] = (negotiationQueue[connId] || env.Promise.resolve()).then(handleOffer).catch((err) => {
-				console.error('[webrtc]', 'NEGOTIATION FAILED', connId, err)
-				failSetup(connId, 'negotiation_failed')
-			})
+			applyOffer(connId, parseJSON(jsonoffer), ev.id)
 			return
 		}
 
@@ -1080,7 +1116,7 @@ function WebRTCConn(options) {
 			if (campaignid) path += `&campaign_id=${encodeURIComponent(campaignid)}`
 			let out = await postForOperation(op, path)
 			op.check()
-			if (out.code !== 200) throw operationError(out.body || 'call_failed')
+			if (out.code !== 200) throw operationError(responseError(out.body, 'call_failed'))
 			let body = parseJSON(out.body)
 			pinSessionApiBase(session.connId, body)
 			if (body && body.call_id) {
@@ -1174,9 +1210,10 @@ function WebRTCConn(options) {
 			let session = await connectOperation(op, stream, true)
 			op.check()
 			let path = 'answer?' + callQuery(callid, session.connId)
+			session.answerSent = true
 			let out = await postForOperation(op, path)
 			op.check()
-			if (out.code !== 200) throw operationError(out.body || 'answer_failed')
+			if (out.code !== 200) throw operationError(responseError(out.body, 'answer_failed'))
 			return {body: parseJSON(out.body)}
 		} catch (err) {
 			if (answerRequest[callid] === op) delete answerRequest[callid]

@@ -263,9 +263,13 @@ A stream granted after cancellation or timeout is stopped. Listener exceptions
 and rejected Promises are logged without interrupting signaling or cleanup.
 
 Common setup errors include `no_stream`, `setup_timeout`, and subscription or
-signaling errors. Error values may include a server response, rather than a
-fixed enum. Check the resolved result's `error` property and also handle rejected
-Promises from application-supplied media providers or browser API failures.
+signaling errors. When the server refuses `listen`, `call` or `answer`, `error`
+is the code of its `{"error": code}` response, such as `unassigned_number` or
+`agent_busy`; a response without a code, or a request that never completed,
+gives `listen_failed`, `call_failed` or `answer_failed`. The same value is the
+`hangup_code` of the local `call_ended` event. It is not a fixed enum. Check the
+resolved result's `error` property and also handle rejected Promises from
+application-supplied media providers or browser API failures.
 
 Transport failures can produce local `call_ended` events. A disconnected peer
 has a 20-second recovery window, the same as the server; failed or closed
@@ -275,6 +279,18 @@ received no RTP for 90 seconds, and an unanswered invitation after 120 seconds.
 A setup whose SDP exchange fails ends at once with `finish_failed` or
 `negotiation_failed` instead of waiting for the setup deadline, and the client
 releases the server connection with `hangup`.
+
+The client also sends `hangup` whenever it ends, on its own, a call the server
+counts this connection in: an outbound call after `listen` was accepted, or an
+inbound call once `answer` was sent. That covers a failed or lost `call` or
+`answer` request, a dead transport, and `shutdown()`. Without it the other
+party stays connected to nothing until the server's ICE timeout. An invitation
+that was never answered is not released this way, because a hangup declines it
+on every device of the agent.
+
+A current server returns the SDP offer in the `listen` response and the client
+answers it from there. The copy published on the connection topic is ignored;
+an older server, which only publishes it, keeps working.
 
 `makeCall` sends `number` and `from_number` with `listen` as well as with
 `call`. A multi-node server uses them to anchor the connection on the node that
@@ -381,10 +397,11 @@ the callback. Streams passed into call setup become owned by the client and
 are stopped on cleanup. New setup for the same call replaces older setup;
 superseded operations can return `replaced`.
 
-`shutdown()` does not stop the supplied realtime instance or send server hangups.
-Call `hangupCall()` first when you need to signal termination. The realtime
-listener remains registered but ignores events after shutdown; dispose an owned
-realtime instance alongside the client.
+`shutdown()` does not stop the supplied realtime instance. It sends a server
+hangup for each live call this client holds a connection in (see above); a
+ringing invitation is only ended locally. The realtime listener remains
+registered but ignores events after shutdown; dispose an owned realtime
+instance alongside the client.
 
 ## Custom HTTP transport
 

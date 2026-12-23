@@ -1458,3 +1458,132 @@ test('a disconnected peer has the same 20-second recovery window as the server',
 	assert.equal((await result).hangup_code, 'webrtc_disconnected_timeout')
 	h.rtc.shutdown()
 })
+
+const hangupsOf = (h) => h.requests.filter((req) => new URL(req.url).pathname === '/wc/hangup')
+
+for (const [name, body, code, error] of [
+	['refused', '{"error":"unassigned_number"}\n', 400, 'unassigned_number'],
+	['refused without a code', '<html>502 Bad Gateway</html>', 502, 'call_failed'],
+	['lost', '', 0, 'call_failed'],
+]) {
+	test('a ' + name + ' dial reports an error code and releases the server connection', async () => {
+		const h = environment({connected: true})
+		const result = h.rtc.makeCall('0900', '0247', Promise.resolve(h.stream()), 'dial')
+		await h.flush()
+		const listen = h.take('listen')
+		listen.cb('{}', 200)
+		await h.flush()
+		h.take('call').cb(body, code)
+		assert.equal((await result).error, error)
+		assert.deepEqual(endedEvents(h).map((ev) => ev.data.call_info.hangup_code), [error])
+		// The server may already be ringing the customer for a connection that is now closed.
+		const hangup = new URL(h.take('hangup').url).searchParams
+		assert.equal(hangup.get('connection_id'), new URL(listen.url).searchParams.get('connection_id'))
+		assert.equal(hangupsOf(h).length, 1)
+		h.rtc.shutdown()
+		assert.equal(hangupsOf(h).length, 1)
+	})
+}
+
+test('a refused answer reports the server code; a refused listen releases nothing', async () => {
+	const h = environment({connected: true})
+	const answer = h.rtc.answerCall('busy', h.stream())
+	await h.flush()
+	h.take('listen').cb('{}', 200)
+	await h.flush()
+	h.take('answer').cb('{"error":"agent_busy"}', 409)
+	assert.equal((await answer).error, 'agent_busy')
+	assert.equal(hangupsOf(h).length, 1)
+	h.rtc.shutdown()
+
+	const refused = environment({connected: true})
+	const dial = refused.rtc.makeCall('0900', '0247', Promise.resolve(refused.stream()), 'nolisten')
+	await refused.flush()
+	refused.take('listen').cb('{"error":"too_many_connections"}', 429)
+	assert.equal((await dial).error, 'too_many_connections')
+	assert.equal(hangupsOf(refused).length, 0)
+	refused.rtc.shutdown()
+})
+
+test('a dead transport releases an answered call but never declines an unanswered one', async () => {
+	const fail = (h) => {
+		const peer = h.peers[0]
+		peer.connectionState = peer.iceConnectionState = 'failed'
+		peer.onconnectionstatechange()
+	}
+	const h = environment({connected: true})
+	const answer = h.rtc.answerCall('live', h.stream())
+	await h.flush()
+	const listen = h.take('listen')
+	listen.cb('{}', 200)
+	await h.flush()
+	h.take('answer').cb('{}', 200)
+	assert.equal((await answer).error, undefined)
+	fail(h)
+	assert.deepEqual(endedEvents(h).map((ev) => ev.data.call_info.hangup_code), ['webrtc_transport_failed'])
+	const hangup = new URL(h.take('hangup').url).searchParams
+	assert.equal(hangup.get('call_id'), 'live')
+	assert.equal(hangup.get('connection_id'), new URL(listen.url).searchParams.get('connection_id'))
+	h.rtc.shutdown()
+	assert.equal(hangupsOf(h).length, 1)
+
+	// Hanging up an invitation that was never answered would stop it ringing on the agent's other devices.
+	const ringing = environment({connected: true})
+	ringing.rtc.joinCall('ringing', ringing.stream(), () => {})
+	await ringing.flush()
+	ringing.take('listen').cb('{}', 200)
+	await ringing.flush()
+	fail(ringing)
+	assert.equal(endedEvents(ringing).length, 1)
+	ringing.rtc.shutdown()
+	assert.equal(hangupsOf(ringing).length, 0)
+})
+
+test('shutdown releases a live call and leaves a ringing invitation alone', async () => {
+	const h = environment({connected: true})
+	const {result} = await activeOutbound(h, 'leaving')
+	h.rtc.shutdown()
+	assert.equal((await result).error, 'shutdown')
+	assert.equal(new URL(h.take('hangup').url).searchParams.get('call_id'), 'leaving')
+	assert.equal(hangupsOf(h).length, 1)
+
+	const ringing = environment()
+	ringing.emit({type: 'call_invited', data: {call_info: {call_id: 'invite', direction: 'inbound', status: 'dialing'}}})
+	ringing.rtc.shutdown()
+	assert.equal(hangupsOf(ringing).length, 0)
+})
+
+test('the offer of a listen response is answered once, with or without its realtime copy', async () => {
+	const h = environment()
+	let offers = 0
+	h.rtc.joinCall('direct', h.stream(), () => {})
+	await h.flush()
+	h.peers[0].setRemoteDescription = () => {
+		offers++
+		return Promise.resolve()
+	}
+	const listen = h.take('listen')
+	listen.cb(JSON.stringify({ok: true, offer: {type: 'offer', sdp: 'test'}}), 200)
+	await h.flush()
+	assert.equal(offers, 1)
+	const finish = new URL(h.take('finish').url).searchParams
+	assert.equal(finish.get('connection_id'), new URL(listen.url).searchParams.get('connection_id'))
+	offered(h, listen) // the same offer, published for older clients
+	await h.flush()
+	assert.equal(offers, 1)
+	assert.equal(h.requests.filter((req) => new URL(req.url).pathname === '/wc/finish').length, 1)
+	h.rtc.shutdown()
+
+	// An older server answers listen without an offer and sends it over realtime only.
+	const old = environment()
+	old.rtc.joinCall('legacy', old.stream(), () => {})
+	await old.flush()
+	const legacy = old.take('listen')
+	legacy.cb('{}', 200)
+	await old.flush()
+	assert.equal(old.requests.some((req) => new URL(req.url).pathname === '/wc/finish'), false)
+	offered(old, legacy)
+	await old.flush()
+	assert.ok(old.take('finish'))
+	old.rtc.shutdown()
+})
