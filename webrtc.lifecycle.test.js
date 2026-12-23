@@ -1298,3 +1298,163 @@ for (const timeoutOn of ['pinned host', 'gateway']) {
 		assert.equal(h.timerCount(), 0)
 	})
 }
+
+function offered(h, listen, id = 'offer') {
+	h.emit({
+		id,
+		type: 'webrtc_negotiation_offered',
+		data: {
+			webrtc_message: {
+				connection_id: new URL(listen.url).searchParams.get('connection_id'),
+				offer: JSON.stringify({type: 'offer', sdp: 'test'}),
+			},
+		},
+	})
+}
+
+const endedEvents = (h) => h.events.filter((ev) => ev.type === 'call_ended')
+
+test('outbound listen announces the destination and every parameter is encoded', async () => {
+	const h = environment()
+	const result = h.rtc.makeCall('+84 900&x=1', '0247 300#2077', Promise.resolve(h.stream()), 'call id&x=2')
+	await h.flush()
+	const listen = new URL(h.take('listen').url).searchParams
+	assert.equal(listen.get('number'), '+84 900&x=1')
+	assert.equal(listen.get('from_number'), '0247 300#2077')
+	assert.equal(listen.get('call_id'), 'call id&x=2')
+	assert.equal(listen.get('account_id'), 'ac-test')
+	assert.equal(listen.get('x-access-token'), 'ac-test_ag-test_secret')
+	assert.equal(listen.get('x'), null)
+	h.rtc.hangupCall('call id&x=2')
+	const hangup = new URL(h.take('hangup').url).searchParams
+	assert.equal(hangup.get('call_id'), 'call id&x=2')
+	assert.equal(hangup.get('connection_id'), null)
+	assert.equal((await result).status, 'ended')
+	h.rtc.shutdown()
+
+	// Only a dial knows its destination. Answering and joining do not send one.
+	const other = environment()
+	other.rtc.answerCall('incoming', other.stream())
+	await other.flush()
+	assert.equal(new URL(other.take('listen').url).searchParams.has('number'), false)
+	other.rtc.shutdown()
+})
+
+test('a rejected finish ends the setup at once and releases the server connection', async () => {
+	const h = environment()
+	const result = h.rtc.answerCall('fin', h.stream())
+	await h.flush()
+	const listen = h.take('listen')
+	listen.cb('{}', 200)
+	await h.flush()
+	offered(h, listen)
+	await h.flush()
+	h.take('finish').cb('{"error":"boom"}', 500)
+	assert.equal((await result).error, 'finish_failed')
+	assert.deepEqual(endedEvents(h).map((ev) => ev.data.call_info.hangup_code), ['finish_failed'])
+	assert.equal(h.peers[0].signalingState, 'closed')
+	const hangup = new URL(h.take('hangup').url).searchParams
+	assert.equal(hangup.get('call_id'), 'fin')
+	assert.equal(hangup.get('connection_id'), new URL(listen.url).searchParams.get('connection_id'))
+	h.rtc.shutdown()
+	assert.equal(h.timerCount(), 0)
+})
+
+test('a failed negotiation ends the setup without waiting for the deadline', async () => {
+	const h = environment()
+	let outcome
+	h.rtc.joinCall('neg', h.stream(), (err) => {
+		outcome = err
+	})
+	await h.flush()
+	const listen = h.take('listen')
+	listen.cb('{}', 200)
+	await h.flush()
+	h.peers[0].setRemoteDescription = () => Promise.reject(Error('bad sdp'))
+	offered(h, listen)
+	await h.flush()
+	assert.equal(outcome, 'negotiation_failed')
+	assert.deepEqual(endedEvents(h).map((ev) => ev.data.call_info.hangup_code), ['negotiation_failed'])
+	assert.equal(new URL(h.take('hangup').url).searchParams.get('call_id'), 'neg')
+	h.rtc.shutdown()
+	assert.equal(h.timerCount(), 0)
+})
+
+test('a failed renegotiation leaves an established call alone', async () => {
+	const h = environment({connected: true})
+	const result = h.rtc.makeCall('to', 'from', Promise.resolve(h.stream()), 'live')
+	await h.flush()
+	const listen = h.take('listen')
+	listen.cb('{}', 200)
+	await h.flush()
+	h.take('call').cb('{}', 200)
+	await h.flush()
+	offered(h, listen)
+	await h.flush()
+	h.take('finish').cb('', 500)
+	h.peers[0].setRemoteDescription = () => Promise.reject(Error('glare'))
+	offered(h, listen, 'second')
+	await h.tick(1000)
+	assert.equal(endedEvents(h).length, 0)
+	assert.equal(h.requests.some((r) => new URL(r.url).pathname === '/wc/hangup'), false)
+	ended(h, listen)
+	assert.equal((await result).status, 'ended')
+	h.rtc.shutdown()
+})
+
+async function activeOutbound(h, callid) {
+	const result = h.rtc.makeCall('to', 'from', Promise.resolve(h.stream()), callid)
+	await h.flush()
+	const listen = h.take('listen')
+	listen.cb('{}', 200)
+	await h.flush()
+	h.take('call').cb('{}', 200)
+	await h.flush()
+	h.emit({type: 'call_joined', data: {call_info: {
+		call_id: callid, status: 'active', direction: 'outbound', device_id: new URL(listen.url).searchParams.get('connection_id'),
+	}}})
+	// Wrapped so that awaiting the helper waits for the setup, not for the call to end.
+	return {result}
+}
+
+test('a dead inbound path ends an active call after 90 seconds even while the microphone sends', async () => {
+	const h = environment({connected: true})
+	const {result} = await activeOutbound(h, 'rtp')
+	let received = 0
+	let receiving = true
+	h.peers[0].getStats = async () => {
+		if (receiving) received += 250
+		return new Map([
+			['in', {id: 'in', type: 'inbound-rtp', kind: 'audio', packetsReceived: received}],
+			['out', {id: 'out', type: 'outbound-rtp', kind: 'audio', packetsSent: h.env.Date.now()}],
+		])
+	}
+	await h.tick(200000)
+	assert.equal(endedEvents(h).length, 0)
+	receiving = false
+	await h.tick(90000)
+	assert.equal(endedEvents(h).length, 0)
+	await h.tick(10000)
+	assert.equal((await result).hangup_code, 'webrtc_rtp_timeout')
+	h.rtc.shutdown()
+})
+
+test('a disconnected peer has the same 20-second recovery window as the server', async () => {
+	const h = environment({connected: true})
+	const {result} = await activeOutbound(h, 'drop')
+	const peer = h.peers[0]
+	peer.connectionState = peer.iceConnectionState = 'disconnected'
+	peer.onconnectionstatechange()
+	await h.tick(19000)
+	peer.connectionState = peer.iceConnectionState = 'connected'
+	peer.onconnectionstatechange()
+	await h.tick(60000)
+	assert.equal(endedEvents(h).length, 0)
+	peer.connectionState = peer.iceConnectionState = 'disconnected'
+	peer.onconnectionstatechange()
+	await h.tick(19999)
+	assert.equal(endedEvents(h).length, 0)
+	await h.tick(1)
+	assert.equal((await result).hangup_code, 'webrtc_disconnected_timeout')
+	h.rtc.shutdown()
+})

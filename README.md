@@ -268,9 +268,17 @@ fixed enum. Check the resolved result's `error` property and also handle rejecte
 Promises from application-supplied media providers or browser API failures.
 
 Transport failures can produce local `call_ended` events. A disconnected peer
-has a 30-second recovery window; failed or closed transports end immediately.
-The client also checks for stale RTP counters and unanswered invitations, with
-90-second and 120-second thresholds respectively when their checks apply.
+has a 20-second recovery window, the same as the server; failed or closed
+transports end immediately. The client also ends an active call that has
+received no RTP for 90 seconds, and an unanswered invitation after 120 seconds.
+
+A setup whose SDP exchange fails ends at once with `finish_failed` or
+`negotiation_failed` instead of waiting for the setup deadline, and the client
+releases the server connection with `hangup`.
+
+`makeCall` sends `number` and `from_number` with `listen` as well as with
+`call`. A multi-node server uses them to anchor the connection on the node that
+owns the number, so audio is not relayed between nodes.
 
 `WebPhone` currently exposes no `shutdown()` or `destroy()` method. Hanging up
 releases call media but does not stop its integration refresh timer, remove its

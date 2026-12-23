@@ -36,6 +36,13 @@ function WebRTCConn(options) {
 		} catch (e) {}
 	}
 	let serverCalls = {}
+	// Every per-call request carries the same identity. Values are always encoded:
+	// call IDs and tokens come from outside this module.
+	let enc = (value) => encodeURIComponent(value === undefined || value === null ? '' : value)
+	let callQuery = (callid, connId) =>
+		`x-access-token=${enc(access_token)}` +
+		(connId ? `&connection_id=${enc(connId)}` : '') +
+		`&call_id=${enc(callid)}&account_id=${enc(accid)}`
 
 	let call2Connection = {}
 	let dialingRequest = {}
@@ -44,9 +51,12 @@ function WebRTCConn(options) {
 	let callLegs = Object.create(null)
 	let publish
 
-	// ICE consent is the primary liveness signal. RTP is only a secondary signal because
-	// silence is a valid call state and must not cause an immediate local hangup.
-	const disconnectGraceMs = 30000
+	// ICE consent is the primary liveness signal. Inbound RTP is only a secondary signal:
+	// the server sends a frame every 20ms on an active call, silence included, so a long
+	// gap means its media path is gone even though ICE still answers.
+	// The server ends a connection 20s after it turns disconnected; waiting longer here
+	// would only keep showing a call the server has already released.
+	const disconnectGraceMs = 20000
 	const rtpStaleMs = 90000
 	const inviteStaleMs = 120000
 	const keepaliveIntervalMs = 10000
@@ -331,7 +341,7 @@ function WebRTCConn(options) {
 			if (dead || getSessionByConn(connId) !== session || isCallEndedLocally(callid)) return
 			postPerCall(
 				callid,
-				`ice-candidates?x-access-token=${access_token}&connection_id=${connId}&call_id=${callid}&account_id=${accid}`,
+				'ice-candidates?' + callQuery(callid, connId),
 				jsonify(event.candidate),
 			)
 		}
@@ -454,9 +464,7 @@ function WebRTCConn(options) {
 
 	let startKeepalive = (session) => {
 		const {callid, connId} = session
-		const path = 'keepalive?x-access-token=' + encodeURIComponent(access_token) +
-			'&connection_id=' + encodeURIComponent(connId) + '&call_id=' + encodeURIComponent(callid) +
-			'&account_id=' + encodeURIComponent(accid)
+		const path = 'keepalive?' + callQuery(callid, connId)
 		let stopped = false
 		let pending
 		const cancelPending = () => {
@@ -498,7 +506,10 @@ function WebRTCConn(options) {
 		send()
 	}
 
-	let connectOperation = async (op, stream, talk) => {
+	// dial = {number, from_number} of an outbound call. Telling the server at listen time
+	// lets it anchor the PeerConnection on the node that owns the number, instead of
+	// relaying narrowband audio between two nodes once /call reveals it.
+	let connectOperation = async (op, stream, talk, dial) => {
 		op.check()
 		op.stream = stream
 		let session = initSession(op.callid, op)
@@ -511,8 +522,9 @@ function WebRTCConn(options) {
 		if (subscribed && subscribed.error) throw operationError(subscribed.error)
 		session.status = 'joining'
 		let started = env.Date.now()
-		let url = `${apiUrl}listen?x-access-token=${access_token}&connection_id=${session.connId}&call_id=${op.callid}&account_id=${accid}`
+		let url = apiUrl + 'listen?' + callQuery(op.callid, session.connId)
 		if (talk) url += '&talk=true'
+		if (dial && dial.number) url += `&number=${enc(dial.number)}&from_number=${enc(dial.from_number)}`
 		let out = await requestForOperation(op, url)
 		op.check()
 		collect(talk ? 'join_call' : 'listen_call', op.callid, env.Date.now() - started)
@@ -540,9 +552,7 @@ function WebRTCConn(options) {
 		op.check()
 		session.status = 'connected'
 		if (session.peer.getStats) {
-			const path = 'quality?x-access-token=' + encodeURIComponent(access_token) +
-				'&connection_id=' + encodeURIComponent(session.connId) + '&call_id=' + encodeURIComponent(op.callid) +
-				'&account_id=' + encodeURIComponent(accid)
+			const path = 'quality?' + callQuery(op.callid, session.connId)
 			session.stopQuality = startReceiverQuality(
 				env,
 				session.peer,
@@ -562,9 +572,23 @@ function WebRTCConn(options) {
 		stopStream(op.stream)
 		if (!dead && !replaced && reason !== 'call_ended' && !isCallEndedLocally(op.callid)) {
 			expireCall({call_id: op.callid, hangup_code: String(reason)})
-			if (reason === 'setup_timeout' && op.connId) signalHangup(op.callid, base, op.leg, current?.listenAccepted ? op.connId : undefined)
+			// The server still holds a connection that will never carry media. Release it.
+			let abandoned = reason === 'setup_timeout' || reason === 'finish_failed' || reason === 'negotiation_failed'
+			if (abandoned && op.connId) signalHangup(op.callid, base, op.leg, current?.listenAccepted ? op.connId : undefined)
 		}
 		return reason
+	}
+
+	// The SDP exchange failed, so ICE can never connect. End the setup now rather than
+	// leave the user waiting for the setup deadline. An established call is left alone:
+	// only its renegotiation failed and the media it already has keeps flowing.
+	let failSetup = (connId, reason) => {
+		let session = getSessionByConn(connId)
+		let ice = session && session.peer && session.peer.iceConnectionState
+		if (!session || ice === 'connected' || ice === 'completed') return
+		for (let op of operations) {
+			if (op.connId === connId) op.cancel(reason)
+		}
 	}
 
 	let readyToSendCandidateResolve = {}
@@ -677,14 +701,16 @@ function WebRTCConn(options) {
 		statsPromise
 			.then((reports) => {
 				if (!reports || !reports.forEach || session.peer !== peer || session.transportEnded) return
+				// Only received packets count. The microphone keeps sending whether or not
+				// anyone is there, so sent packets would hide a dead inbound path forever.
 				let packets = 0
 				let hasRtpReport = false
 				reports.forEach((report) => {
-					if (report.type != 'inbound-rtp' && report.type != 'outbound-rtp') return
+					if (report.type != 'inbound-rtp') return
 					let kind = report.kind || report.mediaType
 					if (kind && kind != 'audio') return
 					hasRtpReport = true
-					packets += Number(report.packetsReceived || 0) + Number(report.packetsSent || 0)
+					packets += Number(report.packetsReceived || 0)
 				})
 				if (!hasRtpReport) return
 				let now = env.Date.now()
@@ -950,18 +976,18 @@ function WebRTCConn(options) {
 							)
 								return
 							// call_id: server dùng để log theo cuộc gọi
-							let path = `finish?x-access-token=${access_token}&connection_id=${connId}&call_id=${session.callid}&version=2&negotiation_id=${negid}&account_id=${accid}`
+							let path = 'finish?' + callQuery(session.callid, connId) + `&version=2&negotiation_id=${enc(negid)}`
 							postPerCall(session.callid, path, jsonify(answer), function (body, code) {
-								if (code !== 200) {
-									return console.error('CANNOT FINISH', body)
-								}
-								return
+								if (code === 200) return
+								console.error('[webrtc]', 'CANNOT FINISH', connId, code, body)
+								failSetup(connId, 'finish_failed')
 							})
 						})
 					})
 			}
 			negotiationQueue[connId] = (negotiationQueue[connId] || env.Promise.resolve()).then(handleOffer).catch((err) => {
 				console.error('[webrtc]', 'NEGOTIATION FAILED', connId, err)
+				failSetup(connId, 'negotiation_failed')
 			})
 			return
 		}
@@ -1046,9 +1072,9 @@ function WebRTCConn(options) {
 			op.check()
 			call.mic = 'ready'
 			publish({created: now, type: 'call_ringing', data: {call_info: {call_id: callid}}})
-			let session = await connectOperation(op, stream, true)
+			let session = await connectOperation(op, stream, true, {number, from_number: fromnumber})
 			op.check()
-			let path = `call?x-access-token=${access_token}&connection_id=${session.connId}&call_id=${callid}&number=${encodeURIComponent(number)}&from_number=${encodeURIComponent(fromnumber || '')}&account_id=${accid}`
+			let path = 'call?' + callQuery(callid, session.connId) + `&number=${enc(number)}&from_number=${enc(fromnumber)}`
 			if (channel) path += `&channel=${encodeURIComponent(channel)}`
 			if (outboundcallentryid) path += `&outbound_call_entry_id=${encodeURIComponent(outboundcallentryid)}`
 			if (campaignid) path += `&campaign_id=${encodeURIComponent(campaignid)}`
@@ -1081,8 +1107,7 @@ function WebRTCConn(options) {
 
 	let signalHangup = (callid, base, leg, connId) => {
 		if (callLegs[callid] !== leg) return
-		let path = `hangup?x-access-token=${access_token}&call_id=${callid}&account_id=${accid}`
-		if (connId) path += '&connection_id=' + encodeURIComponent(connId)
+		let path = 'hangup?' + callQuery(callid, connId)
 		try {
 			callAPI('post', base + path, undefined, (body, code) => {
 				if (!dead && callLegs[callid] === leg && (!code || code < 0) && base !== apiUrl) {
@@ -1148,7 +1173,7 @@ function WebRTCConn(options) {
 			let stream = await acquireStream(op, source)
 			let session = await connectOperation(op, stream, true)
 			op.check()
-			let path = `answer?x-access-token=${access_token}&connection_id=${session.connId}&call_id=${callid}&account_id=${accid}`
+			let path = 'answer?' + callQuery(callid, session.connId)
 			let out = await postForOperation(op, path)
 			op.check()
 			if (out.code !== 200) throw operationError(out.body || 'answer_failed')
@@ -1195,7 +1220,7 @@ function WebRTCConn(options) {
 		let op = createOperation(callid)
 		op.connId = connId
 		try {
-			let path = `dtmf?x-access-token=${access_token}&connection_id=${connId}&call_id=${callid}&key=${encodeURIComponent(key)}&account_id=${accid}`
+			let path = 'dtmf?' + callQuery(callid, connId) + `&key=${enc(key)}`
 			let out = await postForOperation(op, path)
 			op.check()
 			let body = parseJSON(out.body)
@@ -1212,9 +1237,7 @@ function WebRTCConn(options) {
 		if (!connId || dead || isCallEndedLocally(callid) || this.matchCall(callid)?.status !== 'active') {
 			return env.Promise.resolve({error: 'unknown_connection'})
 		}
-		let path = 'attended-transfer?account_id=' + encodeURIComponent(accid) +
-			'&call_id=' + encodeURIComponent(callid) + '&connection_id=' + encodeURIComponent(connId) +
-			'&x-access-token=' + encodeURIComponent(access_token) + '&action=' + encodeURIComponent(action)
+		let path = 'attended-transfer?' + callQuery(callid, connId) + '&action=' + enc(action)
 		if (number) path += '&number=' + encodeURIComponent(number)
 		if (consultationId) path += '&consultation_id=' + encodeURIComponent(consultationId)
 		return new env.Promise((resolve) => {
@@ -1263,9 +1286,7 @@ function WebRTCConn(options) {
 			let connId = getConnIdByCall(callid)
 			if (!connId) return rs({body: {}})
 			let start = env.Date.now()
-			let path = `refer?x-access-token=${access_token}&connection_id=${connId}&call_id=${callid}&number=${encodeURIComponent(
-				tonumber,
-			)}&account_id=${accid}`
+			let path = 'refer?' + callQuery(callid, connId) + `&number=${enc(tonumber)}`
 			postPerCall(callid, path, undefined, (body, code) => {
 				collect('transfer_call', callid, env.Date.now() - start)
 				body = parseJSON(body)
